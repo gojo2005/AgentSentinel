@@ -1,14 +1,10 @@
 """LangGraph tool-calling agent for the AgentSentinel sample application."""
 
-import os
-import re
-from collections.abc import Mapping
-from pathlib import Path
+import logging
 from time import perf_counter
 from typing import Any
 from uuid import UUID, uuid4
 
-from dotenv import dotenv_values
 from langchain_core.messages import (
     AIMessage,
     AnyMessage,
@@ -20,24 +16,36 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 
-from app.agent.model_factory import create_chat_model, get_model_identity
+from app.agent.model_factory import (
+    ModelSpec, create_chat_model, get_model_identity, invocation_messages,
+)
 from app.agent.tools import calculator, knowledge_base_search, mock_weather
+from app.core.sanitization import redact_configured_secrets
 from app.monitoring.event_logger import EventLogger
 from app.monitoring.pricing import estimate_model_cost
+from app.monitoring.tool_errors import ISSUES, classify_tool_error
+from app.monitoring.usage import extract_token_usage as _extract_token_usage
 
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_log = logging.getLogger("agentsentinel.monitoring")
 _AGENT_NAME = "AgentSentinel Sample AI Assistant"
 _RUN_ID_CONFIG_KEY = "agentsentinel_run_id"
 _RUN_ID_METADATA_KEY = "agentsentinel_run_id"
+_MODEL_CONFIG_KEY = "agentsentinel_model"
 _EVENT_LOGGER_CONFIG_KEY = "agentsentinel_event_logger"
-_CREDENTIAL_PATTERN = re.compile(
-    r"(?i)(\b(?:api[_-]?key|access[_-]?token|password|secret)\b\s*[:=]\s*)"
-    r"([^\s,;]+)|\b(?:gsk_|sk-|sk_|xox[baprs]-)[A-Za-z0-9_-]{16,}\b"
-)
+
+
+def _time_tool(request, execute):
+    """Time a single ToolNode invocation, including parallel calls independently."""
+    started = perf_counter()
+    result = execute(request)
+    if isinstance(result, ToolMessage):
+        result.response_metadata["agentsentinel_duration_ms"] = (perf_counter() - started) * 1000
+    return result
+
 
 _TOOLS = [calculator, knowledge_base_search, mock_weather]
-_TOOL_NODE = ToolNode(_TOOLS)
+_TOOL_NODE = ToolNode(_TOOLS, wrap_tool_call=_time_tool)
 _SYSTEM_PROMPT = """\
 You are AgentSentinel's sample AI assistant.
 
@@ -75,81 +83,15 @@ def _safe_error_description(error: Exception, operation: str) -> str:
     return f"{operation} failed ({type(error).__name__})."
 
 
-def _reported_token_count(value: Any) -> int | None:
-    """Return a positive integer token count, excluding adapter zero defaults."""
-    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-        return value
-    return None
-
-
-def _extract_token_usage(response: Any | None) -> dict[str, Any]:
-    """Normalize reported usage while treating missing/ambiguous counts as unknown."""
-    usage_metadata = getattr(response, "usage_metadata", None)
-    if not isinstance(usage_metadata, Mapping):
-        usage_metadata = {}
-
-    input_tokens = _reported_token_count(usage_metadata.get("input_tokens"))
-    output_tokens = _reported_token_count(usage_metadata.get("output_tokens"))
-    total_tokens = _reported_token_count(usage_metadata.get("total_tokens"))
-    if total_tokens is None and input_tokens is not None and output_tokens is not None:
-        total_tokens = input_tokens + output_tokens
-
-    return {
-        "available": all(
-            count is not None
-            for count in (input_tokens, output_tokens, total_tokens)
-        ),
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "total_tokens": total_tokens,
-    }
-
-
-def _redact_sensitive_data(value: Any) -> Any:
-    """Redact configured credentials and common secret formats from event data."""
-    dotenv_settings = dotenv_values(_PROJECT_ROOT / ".env")
-    secret_values = {
-        secret.strip()
-        for name, secret in {
-            **dotenv_settings,
-            **os.environ,
-        }.items()
-        if secret
-        and any(
-            marker in name.casefold()
-            for marker in ("key", "secret", "token", "password", "credential")
+def _record(logger: EventLogger, **fields: Any) -> None:
+    """Agent monitoring is best effort even for caller-supplied strict loggers."""
+    try:
+        logger.log_event(**fields)
+    except Exception as error:
+        _log.error(
+            "Monitoring failed run_id=%s event_type=%s exception_type=%s",
+            fields.get("run_id"), fields.get("event_type"), type(error).__name__,
         )
-    }
-
-    if isinstance(value, str):
-        redacted_value = value
-        for secret in secret_values:
-            redacted_value = redacted_value.replace(secret, "[REDACTED]")
-        return _CREDENTIAL_PATTERN.sub(
-            lambda match: (
-                f"{match.group(1)}[REDACTED]"
-                if match.group(1)
-                else "[REDACTED]"
-            ),
-            redacted_value,
-        )
-    if isinstance(value, dict):
-        return {
-            key: (
-                "[REDACTED]"
-                if any(
-                    marker in str(key).casefold()
-                    for marker in ("key", "secret", "token", "password", "credential")
-                )
-                else _redact_sensitive_data(item)
-            )
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [_redact_sensitive_data(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_redact_sensitive_data(item) for item in value)
-    return value
 
 
 def call_model(
@@ -159,17 +101,21 @@ def call_model(
     """Ask the configured provider model for the next assistant message."""
     run_id = _run_id_from_config(config)
     logger = _event_logger_from_config(config)
-    start_time = perf_counter()
-    provider, model_name = get_model_identity()
+    start_time = None
+    spec = config.get("configurable", {}).get(_MODEL_CONFIG_KEY)
+    provider, model_name = (spec.provider, spec.model) if spec else get_model_identity()
     token_usage = _extract_token_usage(None)
     try:
-        selection = create_chat_model(_TOOLS)
+        selection = create_chat_model(_TOOLS, spec) if spec else create_chat_model(_TOOLS)
         provider = selection.provider
         model_name = selection.model_name
-        response = selection.model.invoke(state["messages"], config=config)
-        token_usage = _extract_token_usage(response)
+        messages = invocation_messages(state["messages"], provider)
+        start_time = perf_counter()
+        response = selection.model.invoke(messages, config=config)
+        duration_ms = (perf_counter() - start_time) * 1000
     except Exception as error:
-        logger.log_event(
+        _record(
+            logger,
             run_id=run_id,
             event_type="llm_call",
             agent_name=_AGENT_NAME,
@@ -180,7 +126,7 @@ def call_model(
                 "message_count": len(state["messages"]),
                 "message_types": [message.type for message in state["messages"]],
             },
-            duration_ms=(perf_counter() - start_time) * 1000,
+            duration_ms=(perf_counter() - start_time) * 1000 if start_time is not None else None,
             error=_safe_error_description(error, "Model invocation"),
             metadata={
                 "token_usage": token_usage,
@@ -193,7 +139,13 @@ def call_model(
         )
         raise
 
-    logger.log_event(
+    try:
+        token_usage = _extract_token_usage(response)
+    except Exception as error:
+        _log.warning("Usage metadata unavailable run_id=%s exception_type=%s",
+                     run_id, type(error).__name__)
+    _record(
+        logger,
         run_id=run_id,
         event_type="llm_call",
         agent_name=_AGENT_NAME,
@@ -204,8 +156,8 @@ def call_model(
             "message_count": len(state["messages"]),
             "message_types": [message.type for message in state["messages"]],
         },
-        output=_redact_sensitive_data(response.content),
-        duration_ms=(perf_counter() - start_time) * 1000,
+        output=redact_configured_secrets(response.content),
+        duration_ms=duration_ms,
         metadata={
             "token_usage": token_usage,
             "estimated_cost": estimate_model_cost(
@@ -236,11 +188,12 @@ def call_tools(
         tool_updates = _TOOL_NODE.invoke(state, config=config)
     except Exception as error:
         duration_ms = (perf_counter() - start_time) * 1000
-        logger.log_event(
+        _record(
+            logger,
             run_id=run_id,
             event_type="tool_call",
             agent_name=_AGENT_NAME,
-            tool_name="tool_batch",
+            tool_name=tool_calls[0]["name"] if len(tool_calls) == 1 else "tool_batch",
             status="failure",
             duration_ms=duration_ms,
             error=_safe_error_description(error, "Tool execution"),
@@ -252,7 +205,6 @@ def call_tools(
         )
         raise
 
-    duration_ms = (perf_counter() - start_time) * 1000
     tool_messages = [
         message
         for message in tool_updates.get("messages", [])
@@ -264,23 +216,35 @@ def call_tools(
 
     for tool_call in tool_calls:
         tool_result = results_by_call_id.get(tool_call["id"])
-        failed = tool_result is not None and tool_result.status == "error"
-        logger.log_event(
+        missing = tool_result is None
+        failed = missing or tool_result.status == "error"
+        duration_ms = None if missing else tool_result.response_metadata.get(
+            "agentsentinel_duration_ms"
+        )
+        error = category = None
+        if failed:
+            message = "Missing tool result." if missing else tool_result.content
+            category = classify_tool_error(tool_call["name"], message)
+            error = ISSUES[category].title + "." if category else "Tool execution returned an error."
+        _record(
+            logger,
             run_id=run_id,
             event_type="tool_call",
             agent_name=_AGENT_NAME,
             tool_name=tool_call["name"],
             status="failure" if failed else "success",
-            input=_redact_sensitive_data(tool_call.get("args")),
+            input=redact_configured_secrets(tool_call.get("args")),
             output=(
-                _redact_sensitive_data(tool_result.content)
-                if tool_result is not None
+                redact_configured_secrets(tool_result.content)
+                if not failed
                 else None
             ),
             duration_ms=duration_ms,
-            error="Tool execution returned an error." if failed else None,
+            error=error,
             metadata={
-                "duration_scope": "tool_batch",
+                "duration_scope": "individual",
+                **({"error_category": category} if category else {}),
+                "tool_call_id": tool_call["id"],
                 "requested_tool_count": len(tool_calls),
             },
         )
@@ -308,20 +272,27 @@ def _build_agent():
 agent = _build_agent()
 
 
-def run_agent(question: str, logger: EventLogger | None = None) -> str:
+def run_agent(
+    question: str,
+    logger: EventLogger | None = None,
+    *,
+    model: ModelSpec | None = None,
+    run_id: UUID | None = None,
+) -> str:
     """Run the agent for one question and return its final answer."""
     if not question.strip():
         raise ValueError("Please provide a question for the agent.")
 
     selected_logger = logger if logger is not None else EventLogger()
-    run_id = uuid4()
+    run_id = run_id or uuid4()
     start_time = perf_counter()
-    selected_logger.log_event(
+    _record(
+        selected_logger,
         run_id=run_id,
         event_type="run_started",
         agent_name=_AGENT_NAME,
         status="started",
-        input={"question": _redact_sensitive_data(question)},
+        input={"question": redact_configured_secrets(question)},
     )
 
     try:
@@ -336,6 +307,7 @@ def run_agent(question: str, logger: EventLogger | None = None) -> str:
                 "configurable": {
                     _RUN_ID_CONFIG_KEY: run_id,
                     _EVENT_LOGGER_CONFIG_KEY: selected_logger,
+                    _MODEL_CONFIG_KEY: model,
                 },
                 "metadata": {_RUN_ID_METADATA_KEY: str(run_id)},
             },
@@ -350,8 +322,11 @@ def run_agent(question: str, logger: EventLogger | None = None) -> str:
                 if isinstance(block, dict) and isinstance(block.get("text"), str)
             ]
             answer = "\n".join(text_blocks)
+        if not answer.strip():
+            raise ValueError("The agent returned an empty answer.")
     except Exception as error:
-        selected_logger.log_event(
+        _record(
+            selected_logger,
             run_id=run_id,
             event_type="run_failed",
             agent_name=_AGENT_NAME,
@@ -361,12 +336,14 @@ def run_agent(question: str, logger: EventLogger | None = None) -> str:
         )
         raise
 
-    selected_logger.log_event(
+    elapsed_ms = (perf_counter() - start_time) * 1000
+    _record(
+        selected_logger,
         run_id=run_id,
         event_type="run_completed",
         agent_name=_AGENT_NAME,
         status="success",
-        output=_redact_sensitive_data(answer),
-        duration_ms=(perf_counter() - start_time) * 1000,
+        output=redact_configured_secrets(answer),
+        duration_ms=elapsed_ms,
     )
     return answer

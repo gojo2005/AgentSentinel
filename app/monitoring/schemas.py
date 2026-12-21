@@ -7,6 +7,9 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, Field
 
 
+PLAYGROUND_PROJECT = "Playground"
+
+
 class ExecutionEvent(BaseModel):
     """A normalized event describing one part of an agent execution."""
 
@@ -65,3 +68,11 @@ class ExecutionEvent(BaseModel):
         default_factory=dict,
         description="Additional event information.",
     )
+
+    @property
+    def project(self) -> str:
+        """Historical internal records need no database backfill."""
+        project = self.metadata.get("project")
+        if self.metadata.get("source") == "sdk" and isinstance(project, str) and project:
+            return project
+        return PLAYGROUND_PROJECT

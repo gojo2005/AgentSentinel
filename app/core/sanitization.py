@@ -1,5 +1,6 @@
 """Shared redaction for credentials in strings and structured values."""
 
+import os
 import re
 from typing import Any
 
@@ -22,20 +23,38 @@ _TOKEN_PATTERN = re.compile(
 )
 
 
-def redact_sensitive_data(value: Any, *, key: str = "") -> Any:
+def redact_sensitive_data(
+    value: Any, *, key: str = "", secrets: set[str] | None = None
+) -> Any:
     """Recursively redact common credential fields and secret string formats."""
     if _SECRET_KEY_PATTERN.search(key):
         return "[REDACTED]"
     if isinstance(value, dict):
         return {
-            str(child_key): redact_sensitive_data(child_value, key=str(child_key))
+            str(child_key): redact_sensitive_data(child_value, key=str(child_key), secrets=secrets)
             for child_key, child_value in value.items()
         }
     if isinstance(value, list):
-        return [redact_sensitive_data(item) for item in value]
+        return [redact_sensitive_data(item, secrets=secrets) for item in value]
     if isinstance(value, tuple):
-        return tuple(redact_sensitive_data(item) for item in value)
+        return tuple(redact_sensitive_data(item, secrets=secrets) for item in value)
     if isinstance(value, str):
+        for secret in secrets or ():
+            value = value.replace(secret, "[REDACTED]")
         redacted = _SECRET_ASSIGNMENT_PATTERN.sub(r"\1\2[REDACTED]", value)
         return _TOKEN_PATTERN.sub("[REDACTED]", redacted)
     return value
+
+
+def redact_configured_secrets(value: Any) -> Any:
+    """Apply shared sanitization and remove configured secret literals."""
+    # Configuration already loaded dotenv at startup. Never reopen it per field.
+    secrets = {
+        secret
+        for name, secret in os.environ.items()
+        if secret and name != "AGENTSENTINEL_MAX_TOKENS" and any(
+            marker in name.casefold()
+            for marker in ("key", "secret", "token", "password", "credential")
+        )
+    }
+    return redact_sensitive_data(value, secrets=secrets)

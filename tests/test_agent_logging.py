@@ -32,7 +32,6 @@ def disable_langsmith_tracing_for_tests(
 ) -> None:
     """Keep graph tests offline and independent of local credentials."""
     monkeypatch.setenv("LANGSMITH_TRACING", "false")
-    monkeypatch.setattr(graph, "dotenv_values", lambda _: {})
 
 
 def install_successful_graph_invoke(
@@ -235,8 +234,8 @@ def test_call_model_logs_selected_provider_and_model_on_success(
         (
             {"input_tokens": 0, "output_tokens": 7, "total_tokens": 7},
             {
-                "available": False,
-                "input_tokens": None,
+                "available": True,
+                "input_tokens": 0,
                 "output_tokens": 7,
                 "total_tokens": 7,
             },
@@ -327,7 +326,7 @@ def test_call_model_records_versioned_estimated_cost_for_priced_model(
     estimate = logger.get_events()[0].metadata["estimated_cost"]
     assert estimate["available"] is True
     assert estimate["amount_usd"] == "0.007000000000"
-    assert estimate["pricing_version"] == "2026-11-09-v1"
+    assert estimate["pricing_version"] == "2026-12-21-v2"
     assert estimate["verified_on"] == "2026-11-09"
     assert estimate["source"].startswith("https://")
 
@@ -509,7 +508,7 @@ def test_model_construction_failure_logs_available_provider_metadata(
     assert event.provider == "OpenAI"
     assert event.model == "openai/gpt-4o-mini"
     assert event.status == "failure"
-    assert event.error == "Model invocation failed (ValueError)."
+    assert event.error == "Model invocation failed (ModelConfigurationError)."
 
 
 def test_model_constructor_exception_text_is_not_logged(
@@ -547,3 +546,170 @@ def test_model_constructor_exception_text_is_not_logged(
     assert event.status == "failure"
     assert event.error == "Model invocation failed (RuntimeError)."
     assert secret_detail not in str(event.error)
+
+@pytest.mark.parametrize(
+    "response, expected",
+    [
+        ({"usage_metadata": {"input_tokens": 0, "output_tokens": 0}}, (0, 0, 0)),
+        ({"response_metadata": {"token_usage": {"prompt_tokens": 9, "completion_tokens": 2}}}, (9, 2, 11)),
+        ({"response_metadata": {"usage": {"input_tokens": 4, "output_tokens": 5}}}, (4, 5, 9)),
+        ({"response_metadata": {"prompt_tokens": 3, "completion_tokens": 2}}, (3, 2, 5)),
+        (SimpleNamespace(usage=SimpleNamespace(prompt_tokens=11, completion_tokens=1)), (11, 1, 12)),
+        ({"token_usage": {"prompt_tokens": True, "completion_tokens": -1, "total_tokens": 0}},
+         (None, None, 0)),
+        ({"usage_metadata": "bad", "response_metadata": [], "usage": {"total_tokens": 1.5}},
+         (None, None, None)),
+        ({"usage_metadata": {"input_tokens": 4, "output_tokens": 0},
+          "response_metadata": {"token_usage": {"prompt_tokens": 4, "completion_tokens": 0,
+                                                 "total_tokens": 4}}}, (4, 0, 4)),
+        ({"input_tokens": 4, "output_tokens": 6, "total_tokens": -1}, (4, 6, 10)),
+    ],
+)
+def test_usage_formats_are_counted_once(response, expected):
+    data = graph._extract_token_usage(response)
+    assert (data["input_tokens"], data["output_tokens"], data["total_tokens"]) == expected
+    assert data["available"] is (None not in expected)
+
+
+def tool_config(logger):
+    return {"configurable": {
+        graph._RUN_ID_CONFIG_KEY: UUID(int=1), graph._EVENT_LOGGER_CONFIG_KEY: logger,
+    }}
+
+
+def tool_state():
+    return {"messages": [AIMessage(content="", tool_calls=[
+        {"name": "calculator", "id": "bad", "args": {"expression": "2/0"}},
+        {"name": "calculator", "id": "good", "args": {"expression": "2+3"}},
+    ])]}
+
+
+def test_real_tool_node_times_and_classifies_individual_calls(monkeypatch):
+    logger = EventLogger()
+    replies = iter([tool_state()["messages"][0], AIMessage(content="Recovered")])
+
+    def respond(messages):
+        results = [message for message in messages if isinstance(message, ToolMessage)]
+        if results:
+            assert [message.status for message in results] == ["error", "success"]
+        return next(replies)
+
+    model = ChatModelSelection(RunnableLambda(respond), "Groq", "test-model")
+    monkeypatch.setattr(graph, "create_chat_model", lambda tools: model)
+    assert run_agent("Calculate", logger) == "Recovered"
+    assert logger.get_events()[-1].event_type == "run_completed"
+    failed, successful = [e for e in logger.get_events() if e.event_type == "tool_call"]
+    assert failed.status == "failure" and failed.error and failed.output is None
+    assert successful.status == "success" and successful.output == "2+3 = 5"
+    for event in (failed, successful):
+        assert event.metadata["duration_scope"] == "individual"
+        assert event.duration_ms is not None and event.duration_ms >= 0
+
+
+def test_missing_tool_message_and_valid_error_text(monkeypatch):
+    logger = EventLogger()
+    result = ToolMessage(content="Error: this is valid quoted text", tool_call_id="good")
+    monkeypatch.setattr(graph._TOOL_NODE, "invoke", lambda *a, **kw: {"messages": [result]})
+    graph.call_tools(tool_state(), tool_config(logger))
+    missing, success = logger.get_events()
+    assert missing.status == "failure" and missing.error == "Missing tool result."
+    assert missing.duration_ms is None
+    assert success.status == "success"
+
+
+def test_missing_knowledge_directory_returns_structured_failure(monkeypatch, tmp_path):
+    from app.agent import tools
+
+    monkeypatch.setattr(tools, "_KNOWLEDGE_BASE_DIRECTORY", tmp_path / "missing")
+    result = tools.knowledge_base_search.invoke({
+        "type": "tool_call", "name": "knowledge_base_search", "args": {"query": "hello"}, "id": "k",
+    })
+    assert result.status == "error"
+    assert str(tmp_path) not in result.content
+
+
+class BrokenSink:
+    def write_event(self, event):
+        raise RuntimeError("private failure detail")
+
+
+def test_production_persistence_is_best_effort_and_safe(monkeypatch, caplog):
+    from app.core import composition
+
+    install_successful_graph_invoke(monkeypatch)
+    monkeypatch.setattr(composition, "SQLAlchemyEventSink", BrokenSink)
+    logger = composition.create_production_event_logger()
+    assert graph.run_agent("hello", logger) == "A deterministic answer."
+    assert logger.persistence_failures == 2
+    assert [e.event_type for e in logger.get_events()] == ["run_started", "run_completed"]
+    assert "Event persistence failed" in caplog.text
+    assert "private failure detail" not in caplog.text
+
+
+def test_tool_exception_survives_monitoring_failure(monkeypatch, caplog):
+    original = ValueError("private tool detail")
+    logger = EventLogger(sink=BrokenSink())
+
+    def fail(*args, **kwargs):
+        raise original
+
+    monkeypatch.setattr(graph._TOOL_NODE, "invoke", fail)
+    with pytest.raises(ValueError) as exc:
+        graph.call_tools(tool_state(), tool_config(logger))
+    assert exc.value is original
+    event = logger.get_events()[0]
+    assert event.status == "failure"
+    assert event.metadata["duration_scope"] == "tool_batch"
+    assert "private" not in caplog.text + str(event)
+
+
+def test_original_run_exception_survives_failed_sink(monkeypatch, caplog):
+    original = TimeoutError("private provider detail")
+
+    def fail(*args, **kwargs):
+        raise original
+
+    monkeypatch.setattr(graph.agent, "invoke", fail)
+    logger = EventLogger(sink=BrokenSink())
+    with pytest.raises(TimeoutError) as exc:
+        run_agent("hello", logger)
+    assert exc.value is original
+    assert logger.get_events()[-1].event_type == "run_failed"
+    assert "private" not in caplog.text + str(logger.get_events())
+
+
+def test_empty_final_answer_fails(monkeypatch):
+    monkeypatch.setattr(graph.agent, "invoke", lambda *a, **kw: {"messages": [AIMessage(content=" ")]})
+    logger = EventLogger()
+    with pytest.raises(ValueError, match="empty answer"):
+        run_agent("hello", logger)
+    assert logger.get_events()[-1].event_type == "run_failed"
+
+
+@pytest.mark.parametrize(("name", "arguments", "category"), [
+    ("calculator", {"expression": "5 / (3 - 3)"}, "division_by_zero"),
+    ("calculator", {"expression": "5 +"}, "invalid_expression"),
+    ("calculator", {"expression": "sum(2)"}, "unsupported_operation"),
+    ("calculator", {"expression": "2 ** 2000"}, "calculator_limit"),
+    ("mock_weather", {"city": "password=private-value"}, "unsupported_city"),
+    ("knowledge_base_search", {"query": " "}, "empty_query"),
+])
+def test_known_tool_errors_use_safe_categories(monkeypatch, name, arguments, category):
+    logger = EventLogger()
+    request = AIMessage(content="", tool_calls=[{"name": name, "args": arguments, "id": "test"}])
+    replies = iter([request, AIMessage(content="Recovered")])
+    model = ChatModelSelection(RunnableLambda(lambda messages: next(replies)), "Groq", "test-model")
+    monkeypatch.setattr(graph, "create_chat_model", lambda tools: model)
+    run_agent("Offline", logger)
+    event = next(e for e in logger.get_events() if e.event_type == "tool_call")
+    assert event.status == "failure" and event.metadata["error_category"] == category
+    assert event.output is None and "private-value" not in str(event)
+
+
+def test_unknown_tool_error_does_not_persist_exception_text(monkeypatch):
+    logger = EventLogger()
+    failed = ToolMessage(content="RuntimeError: private text", status="error", tool_call_id="bad")
+    monkeypatch.setattr(graph._TOOL_NODE, "invoke", lambda *a, **kw: {"messages": [failed]})
+    graph.call_tools(tool_state(), tool_config(logger))
+    assert logger.get_events()[0].error == "Tool execution returned an error."
+    assert "private text" not in str(logger.get_events())

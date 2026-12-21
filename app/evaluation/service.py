@@ -14,13 +14,17 @@ from app.core.workflow_errors import (
     log_workflow_failure,
 )
 from app.evaluation.evaluator import RuleBasedEvaluator
+from app.evaluation.inputs import recorded_inputs, usable_text
 from app.evaluation.llm_judge import LLMJudge
 from app.evaluation.schemas import EvaluationResult
-from app.monitoring.schemas import ExecutionEvent
 from app.storage.event_repository import ExecutionEventRepository
 from app.storage.evaluation_repository import EvaluationResultRepository
 
 EvaluationMethod = Literal["rule_based", "llm_judge"]
+
+
+class InsufficientEvaluationData(ValueError):
+    """Neither the request nor stored events contain an evaluable pair."""
 
 
 class EvaluationRunner(Protocol):
@@ -61,43 +65,57 @@ class EvaluationService:
         self,
         run_id: UUID,
         *,
-        question: str,
-        answer: str,
+        question: str | None = None,
+        answer: str | None = None,
         reference_answer: str | None = None,
         context: str | None = None,
         evaluator: EvaluationMethod = "rule_based",
+        project: str | None = None,
     ) -> EvaluationResult:
         """Evaluate a known run and save a new historical result."""
-        self._validate_inputs(question, answer, reference_answer, context)
+        for field, value in (("question", question), ("answer", answer),
+                             ("reference_answer", reference_answer), ("context", context)):
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"{field} must not be empty when provided.")
+        supplied = {"question": question is not None, "answer": answer is not None}
         if evaluator not in {"rule_based", "llm_judge"}:
             raise ValueError("evaluator must be 'rule_based' or 'llm_judge'.")
         try:
-            events = self._events.get_by_run_id(run_id)
+            exists = self._events.run_exists(run_id, project)
+            if exists and (question is None or answer is None):
+                stored_question, stored_answer = recorded_inputs(self._events.run_boundaries(run_id))
+                question = question or stored_question
+                answer = answer or stored_answer
         except Exception as error:
             correlation_id = log_workflow_failure("evaluation_lookup", error)
             raise EvaluationFailedError(
                 "Evaluation could not be completed.",
                 correlation_id,
             ) from error
-        if not events:
+        if not exists:
             raise ExecutionNotFoundError("Execution not found.")
 
-        if evaluator == "rule_based":
-            result = self._evaluate_with_rules(
-                question,
-                answer,
-                run_id,
-                reference_answer,
-                context,
+        question, answer = usable_text(question), usable_text(answer)
+        if not question or not answer:
+            raise InsufficientEvaluationData("Supply a question and final answer for this run.")
+
+        runner = self._rule_evaluator
+        if evaluator == "llm_judge":
+            try:
+                runner = self._llm_judge_factory()
+            except Exception as error:
+                correlation_id = log_workflow_failure("llm_judge_configuration", error)
+                raise EvaluationConfigurationError(
+                    "The configured LLM judge is unavailable.", correlation_id,
+                ) from error
+        try:
+            result = runner.evaluate(
+                question=question, answer=answer, run_id=run_id,
+                reference_answer=usable_text(reference_answer), context=usable_text(context),
             )
-        else:
-            result = self._evaluate_with_judge(
-                question,
-                answer,
-                run_id,
-                reference_answer,
-                context,
-            )
+        except Exception as error:
+            correlation_id = log_workflow_failure(f"{evaluator}_evaluation", error)
+            raise EvaluationFailedError("Evaluation could not be completed.", correlation_id) from error
         if result.run_id != run_id:
             error = ValueError("Evaluator returned a result for another run.")
             correlation_id = log_workflow_failure("evaluation_association", error)
@@ -105,6 +123,9 @@ class EvaluationService:
                 "Evaluation could not be completed.",
                 correlation_id,
             ) from error
+        result.metadata["input_sources"] = {
+            field: "explicit" if explicit else "execution" for field, explicit in supplied.items()
+        }
         try:
             return self._results.save(result)
         except Exception as error:
@@ -113,74 +134,3 @@ class EvaluationService:
                 "Evaluation result could not be saved.",
                 correlation_id,
             ) from error
-
-    def _evaluate_with_rules(
-        self,
-        question: str,
-        answer: str,
-        run_id: UUID,
-        reference_answer: str | None,
-        context: str | None,
-    ) -> EvaluationResult:
-        try:
-            return self._rule_evaluator.evaluate(
-                question=question,
-                answer=answer,
-                run_id=run_id,
-                reference_answer=reference_answer,
-                context=context,
-            )
-        except Exception as error:
-            correlation_id = log_workflow_failure("rule_evaluation", error)
-            raise EvaluationFailedError(
-                "Evaluation could not be completed.",
-                correlation_id,
-            ) from error
-
-    def _evaluate_with_judge(
-        self,
-        question: str,
-        answer: str,
-        run_id: UUID,
-        reference_answer: str | None,
-        context: str | None,
-    ) -> EvaluationResult:
-        try:
-            judge = self._llm_judge_factory()
-        except Exception as error:
-            correlation_id = log_workflow_failure("llm_judge_configuration", error)
-            raise EvaluationConfigurationError(
-                "The configured LLM judge is unavailable.",
-                correlation_id,
-            ) from error
-
-        try:
-            return judge.evaluate(
-                question=question,
-                answer=answer,
-                run_id=run_id,
-                reference_answer=reference_answer,
-                context=context,
-            )
-        except Exception as error:
-            correlation_id = log_workflow_failure("llm_judge_evaluation", error)
-            raise EvaluationFailedError(
-                "Evaluation could not be completed.",
-                correlation_id,
-            ) from error
-
-    @staticmethod
-    def _validate_inputs(
-        question: str,
-        answer: str,
-        reference_answer: str | None,
-        context: str | None,
-    ) -> None:
-        if not isinstance(question, str) or not question.strip():
-            raise ValueError("question must be a non-empty string.")
-        if not isinstance(answer, str) or not answer.strip():
-            raise ValueError("answer must be a non-empty string.")
-        if reference_answer is not None and not reference_answer.strip():
-            raise ValueError("reference_answer must not be empty when provided.")
-        if context is not None and not context.strip():
-            raise ValueError("context must not be empty when provided.")

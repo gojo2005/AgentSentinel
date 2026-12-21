@@ -11,7 +11,7 @@ from decimal import Decimal
 from typing import Any
 
 
-PRICING_VERSION = "2026-11-09-v1"
+PRICING_VERSION = "2026-12-21-v2"
 _TOKENS_PER_MILLION = Decimal(1_000_000)
 _COST_QUANTUM = Decimal("0.000000000001")
 
@@ -27,9 +27,54 @@ class ModelPricing:
     source: str
     verified_on: date
     effective_through: date | None = None
+    cached_input_usd_per_million: Decimal | None = None
 
 
 _PRICING_CATALOG = {
+    ("groq", "openai/gpt-oss-20b"): ModelPricing(
+        provider="Groq",
+        model="openai/gpt-oss-20b",
+        input_usd_per_million=Decimal("0.17"),
+        cached_input_usd_per_million=Decimal("0.09"),
+        output_usd_per_million=Decimal("0.36"),
+        currency="USD",
+        unit="USD per 1 million tokens",
+        source="https://console.groq.com/docs/model/openai/gpt-oss-20b",
+        verified_on=date(2026, 12, 21),
+    ),
+    ("groq", "openai/gpt-oss-120b"): ModelPricing(
+        provider="Groq",
+        model="openai/gpt-oss-120b",
+        input_usd_per_million=Decimal("0.33"),
+        cached_input_usd_per_million=Decimal("0.17"),
+        output_usd_per_million=Decimal("0.71"),
+        currency="USD",
+        unit="USD per 1 million tokens",
+        source="https://console.groq.com/docs/model/openai/gpt-oss-120b",
+        verified_on=date(2026, 12, 21),
+    ),
+    ("gemini", "gemini/gemini-3.5-flash-lite"): ModelPricing(
+        provider="Gemini",
+        model="gemini/gemini-3.5-flash-lite",
+        input_usd_per_million=Decimal("0.30"),
+        cached_input_usd_per_million=Decimal("0.03"),
+        output_usd_per_million=Decimal("2.50"),
+        currency="USD",
+        unit="USD per 1 million tokens",
+        source="https://ai.google.dev/gemini-api/docs/pricing#gemini-3.5-flash-lite",
+        verified_on=date(2026, 12, 21),
+    ),
+    ("gemini", "gemini/gemini-3.1-flash-lite"): ModelPricing(
+        provider="Gemini",
+        model="gemini/gemini-3.1-flash-lite",
+        input_usd_per_million=Decimal("0.25"),
+        cached_input_usd_per_million=Decimal("0.025"),
+        output_usd_per_million=Decimal("1.50"),
+        currency="USD",
+        unit="USD per 1 million tokens",
+        source="https://ai.google.dev/gemini-api/docs/pricing#gemini-3.1-flash-lite",
+        verified_on=date(2026, 12, 21),
+    ),
     ("anthropic", "anthropic/claude-sonnet-5"): ModelPricing(
         provider="Anthropic",
         model="anthropic/claude-sonnet-5",
@@ -89,11 +134,12 @@ def estimate_model_cost(
     as_of: date | None = None,
 ) -> dict[str, Any]:
     """Estimate a single LLM call cost or return an explicit unavailable result."""
-    catalog_key = (
-        provider.casefold(),
-        model,
-    ) if provider and model else None
-    pricing = _PRICING_CATALOG.get(catalog_key) if catalog_key else None
+    provider_id = (provider or "").strip().casefold()
+    model_id = (model or "").strip()
+    if provider_id == "groq":
+        # "openai/" is part of Groq's native model identifier.
+        model_id = model_id.removeprefix("groq/")
+    pricing = _PRICING_CATALOG.get((provider_id, model_id))
     if pricing is None:
         return _unavailable("model_pricing_unavailable", pricing=None)
 
@@ -119,13 +165,22 @@ def estimate_model_cost(
     ):
         return _unavailable("token_usage_unavailable", pricing=pricing)
 
+    cached = 0
+    cached_rate = pricing.cached_input_usd_per_million
+    if cached_rate is not None:
+        cached = token_usage.get("cached_tokens", 0)
+        if type(cached) is not int or not 0 <= cached <= input_tokens:
+            return _unavailable("invalid_cached_usage", pricing=pricing)
+
     amount = (
-        Decimal(input_tokens) * pricing.input_usd_per_million
+        Decimal(input_tokens - cached) * pricing.input_usd_per_million
+        + Decimal(cached) * (cached_rate or Decimal(0))
         + Decimal(output_tokens) * pricing.output_usd_per_million
     ) / _TOKENS_PER_MILLION
     amount = amount.quantize(_COST_QUANTUM)
     return {
         "available": True,
+        "cached_input_usd_per_million": str(cached_rate) if cached_rate is not None else None,
         "amount_usd": format(amount, "f"),
         "currency": pricing.currency,
         "unit": pricing.unit,

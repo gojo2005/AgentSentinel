@@ -97,3 +97,29 @@ def test_expired_pricing_is_not_applied() -> None:
 
     assert estimate["available"] is False
     assert estimate["reason"] == "pricing_expired"
+
+
+@pytest.mark.parametrize(
+    "model, expected",
+    [("openai/gpt-oss-20b", "0.000222"), ("groq/openai/gpt-oss-120b", "0.000432")],
+)
+def test_groq_exact_pricing_and_cached_subset(model, expected):
+    estimate = estimate_model_cost(
+        "  GrOq ", model,
+        {"available": True, "input_tokens": 1000, "cached_tokens": 250, "output_tokens": 200},
+        as_of=date(2026, 12, 21),
+    )
+    assert estimate["available"]
+    assert Decimal(estimate["amount_usd"]) == Decimal(expected)
+    assert estimate["source"].startswith("https://console.groq.com/docs/model/")
+
+
+def test_groq_unpriced_and_zero_are_distinct():
+    usage = {"available": True, "input_tokens": 0, "output_tokens": 0}
+    day = date(2026, 12, 21)
+    model = "openai/gpt-oss-20b"
+    assert estimate_model_cost("Groq", model + "-unknown", usage, as_of=day)["amount_usd"] is None
+    assert estimate_model_cost("OpenAI", model, usage, as_of=day)["amount_usd"] is None
+    assert Decimal(estimate_model_cost("Groq", model, usage, as_of=day)["amount_usd"]) == 0
+    usage["input_tokens"] = 1
+    assert Decimal(estimate_model_cost("Groq", model, usage, as_of=day)["amount_usd"]) == Decimal("0.00000017")

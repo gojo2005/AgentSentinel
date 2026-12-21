@@ -37,8 +37,9 @@ class EvaluationResult(BaseModel):
         default=None,
         ge=0,
         le=1,
-        description="Optional score for relevance to the supplied context.",
+        description="How relevant the supplied context is to the question.",
     )
+    faithfulness_score: float | None = Field(default=None, ge=0, le=1)
     hallucination_score: float | None = Field(
         default=None,
         ge=0,
@@ -96,6 +97,7 @@ class EvaluationSummary(BaseModel):
         le=1,
         description="Average context relevance score, from 0 to 1, when available.",
     )
+    average_faithfulness_score: float | None = Field(default=None, ge=0, le=1)
     average_hallucination_score: float | None = Field(
         default=None,
         ge=0,

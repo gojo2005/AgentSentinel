@@ -30,6 +30,7 @@ class DiagnosticFinding(BaseModel):
         default_factory=list,
         description="Evidence supporting this finding.",
     )
+    likely_cause: str | None = None
     recommendation: str = Field(
         description="Suggested action to address or investigate the finding.",
     )

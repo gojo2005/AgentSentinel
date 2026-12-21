@@ -50,9 +50,9 @@ AgentSentinel is a monitoring and quality-assurance layer for AI agents. Instead
 
 | Question | Where AgentSentinel answers it |
 |---|---|
-| Did the agent run succeed? | Execution status, Failures page |
+| Did the agent run succeed? | Execution status, Monitoring |
 | Which provider and model were used? | `llm_call` events |
-| How many LLM calls were made? | Per-run LLM call table |
+| How many LLM calls were made? | Execution timeline |
 | Which tools were executed? | `tool_call` events |
 | How long did the run take? | Run and LLM latency |
 | How many tokens were consumed? | Provider-reported token usage |
@@ -68,14 +68,14 @@ The goal is to make agent behavior **observable, measurable, and easier to diagn
 ## 2. Key Capabilities
 
 - **LangGraph agent** with a calculator, a local knowledge-base search, and a simulated weather tool.
-- **Provider-agnostic model factory** supporting Groq (ChatGroq) and OpenAI, Anthropic, and Gemini (via LiteLLM).
+- **Provider-agnostic model factory** supporting Groq, OpenAI, Anthropic and Gemini through LiteLLM.
 - **Standardized monitoring events**: `run_started`, `llm_call`, `tool_call`, `run_completed`, `run_failed`.
 - **Token and latency analytics** based on provider-reported usage, never fabricated.
 - **Failure detection** over recorded execution events.
 - **Two evaluators**: a rule-based heuristic evaluator and an LLM judge.
 - **Rule-based diagnostic engine** producing findings with a Healthy, Warning, or Critical status.
 - **Persistence** with SQLAlchemy, SQLite, repository classes, and Alembic migrations.
-- **FastAPI REST backend** and a **six-page Streamlit dashboard**.
+- **FastAPI REST backend** and a **four-section Streamlit dashboard**.
 
 ---
 
@@ -88,7 +88,7 @@ flowchart TB
     User([User])
 
     subgraph UI["Presentation Layer"]
-        ST["Streamlit Dashboard<br/>Playground, Overview, Executions,<br/>Failures, Evaluations, Diagnostics"]
+        ST["Streamlit Dashboard<br/>Overview, Playground,<br/>Monitoring, Insights"]
     end
 
     subgraph API["API Layer"]
@@ -106,7 +106,7 @@ flowchart TB
     end
 
     subgraph PROV["LLM Providers"]
-        P1["Groq<br/>ChatGroq"]
+        P1["Groq<br/>LiteLLM"]
         P2["OpenAI<br/>LiteLLM"]
         P3["Anthropic<br/>LiteLLM"]
         P4["Gemini<br/>LiteLLM"]
@@ -194,7 +194,7 @@ flowchart TD
     S -->|"Failure"| U["Return error information<br/>and Run ID"]
     T --> V["Dashboard displays response"]
     U --> V
-    V --> W["Executions page shows<br/>event timeline, tokens and latency"]
+    V --> W["Monitoring shows<br/>event timeline, tokens and latency"]
     W --> X([Done])
 ```
 
@@ -234,7 +234,7 @@ flowchart LR
     SQS --> REPO["ExecutionEventRepository"]
     REPO --> DB[("SQLite<br/>execution events table")]
     DB -->|"retrieved by run ID"| API["FastAPI<br/>executions and events endpoints"]
-    API --> DASH["Dashboard<br/>Executions page"]
+    API --> DASH["Dashboard<br/>Monitoring"]
 ```
 
 ### Token usage and latency
@@ -248,7 +248,7 @@ Token usage is read from the provider-reported `AIMessage.usage_metadata` when i
 | LLM call latency | Duration of each model call |
 | Total execution latency | Duration of the complete run |
 
-When a provider does not report usage, the value is treated as **unavailable**, not zero. Estimated cost is shown as unavailable rather than fabricated.
+Unreported usage is marked **unavailable**. Cost estimates use recorded usage and the pricing catalog. Missing rates or usage leave the estimate unavailable.
 
 ---
 
@@ -284,11 +284,13 @@ flowchart TD
     H -->|"No"| I["Calculate execution information<br/>duration and event counts"]
     H1 --> I
     I --> J{"Determine<br/>overall status"}
-    J -->|"Failures recorded"| K["Status: failed"]
-    J -->|"Completed without failures"| L["Status: healthy"]
+    J -->|"Failed terminal event"| K["Status: failed"]
+    J -->|"Successful terminal event"| L["Status: completed"]
+    J -->|"Missing outcome"| U["Status: incomplete"]
+    U --> M
     K --> M["Produce failure summary"]
     L --> M
-    M --> N["Display on Failures page"]
+    M --> N["Display on Monitoring"]
 ```
 
 ---
@@ -302,12 +304,16 @@ AgentSentinel provides two evaluators with different trade-offs.
 | Approach | Lexical heuristics and keyword-oriented checks | A configured chat model with structured output validation |
 | Cost and speed | Fast, no model call | Requires an LLM call |
 | Determinism | Deterministic | Depends on the judge model |
-| Metrics | Correctness, relevance, context relevance, hallucination indicators, overall score | Structured evaluation validated against a schema |
+| Metrics | Correctness, relevance, context relevance, faithfulness, hallucination risk, overall score | Structured evaluation validated against a schema |
 | Best for | Cheap, repeatable first-pass checks | Judgments that need language understanding |
 
-> **Important:** the rule-based evaluator uses heuristics. It is a practical screening tool, not a semantic or scientifically validated evaluator. Treat its scores as indicators.
+In **Insights**, choose a run and select **Run evaluation**. Leave question and answer blank to use the recorded start and successful final response. An explicit value overrides that field. SDK runs omit content by default, so supply the missing text. Insufficient data returns HTTP 422 before any model call or write.
 
-Component scores use a 0 to 1 scale. The overall score is shown on a 0 to 100 scale and compared against a pass/fail threshold.
+The default `rule_based` evaluator measures question keyword coverage in the answer and context. It checks for a normalized reference phrase within the answer and compares each claim with supporting text. Common currency labels, digit grouping and scales such as million are normalized. Mismatched quantities and simple negations count against grounding. These lexical checks can miss paraphrases, complex negation and which entity a value belongs to.
+
+The optional `llm_judge` asks the configured LiteLLM model to assess meaning and supporting claims. Pressing **Run LLM judge** sends sanitized evaluation inputs to the provider and may incur charges.
+
+Overall quality is 100 times the mean of available relevance, correctness, context relevance and faithfulness scores. Hallucination risk is one minus faithfulness and adds no extra weight. Missing dimensions are null. With no usable dimensions, both overall score and pass status are null. New results record their method, input sources, suggestions and scoring version. Existing records retain their original scores.
 
 ### Diagram 4: Evaluation Workflow
 
@@ -328,7 +334,7 @@ flowchart TD
     H -->|"No"| I2["Result: fail"]
     I1 --> J["Persist result<br/>EvaluationResultRepository"]
     I2 --> J
-    J --> K["Display on Evaluations page"]
+    J --> K["Display on Insights"]
 ```
 
 ---
@@ -343,12 +349,31 @@ The `RuleBasedDiagnosticEngine` combines execution events and, when available, e
 | Failed agent run | Execution events |
 | LLM failure | `llm_call` events |
 | Tool failure | `tool_call` events |
+| Incomplete run | Missing terminal status |
+| Excessive token consumption | Recorded model usage |
+| Low correctness | Evaluation result |
 | Low response relevance | Evaluation result |
 | High hallucination score | Evaluation result |
 | Low overall evaluation score | Evaluation result |
 | Slow execution | Execution duration |
 
 Each report contains a summary, individual findings with a severity, and an overall status: **Healthy**, **Warning**, or **Critical**.
+
+AI explanations use sanitized findings, omit raw trace content and can incur provider charges. Empty reports skip the call. Provider or parsing failures leave deterministic findings available. A healthy report means no issues were detected in the available evidence. Check `metadata.quality_coverage` and `metadata.unavailable_metrics` for missing assessments.
+
+### Thresholds
+
+Set process environment variables with the `AGENTSENTINEL_` prefix to override [the defaults](app/core/thresholds.py).
+
+| Variable suffix | Default | Finding condition |
+|---|---:|---|
+| `MAX_LATENCY_MS` | 10000 | Terminal duration exceeds the limit |
+| `MAX_TOKENS` | 8000 | Sum of known model call totals exceeds the limit |
+| `MIN_RELEVANCE` | 0.4 | Answer relevance is below the limit |
+| `MIN_CORRECTNESS` | 0.7 | Correctness is below the limit |
+| `MAX_HALLUCINATION_RISK` | 0.7 | Risk reaches or exceeds the limit |
+| `MIN_QUALITY` | 70 | Overall score falls below the passing score |
+| `HIGH_SEVERITY_BELOW` | 50 | A low overall score below this value has high severity |
 
 ### Diagram 6: Diagnostic Workflow
 
@@ -372,7 +397,7 @@ flowchart TD
     G -->|"Moderate findings"| H2["Warning"]
     G -->|"Severe findings"| H3["Critical"]
     H1 & H2 & H3 --> I["Persist report and findings<br/>DiagnosticReportRepository"]
-    I --> J["Display findings on Diagnostics page"]
+    I --> J["Display findings on Insights"]
 ```
 
 ---
@@ -453,32 +478,43 @@ The backend exposes agent execution, history, evaluation, and diagnostics. Inter
 |---|---|---|
 | `GET` | `/health` | Health check |
 | `POST` | `/api/v1/agent/run` | Run the agent on a question |
-| `GET` | `/api/v1/executions` | List executions |
+| `GET` | `/api/v1/models` | List locally configured model options |
+| `POST` | `/api/v1/agent/compare` | Compare two models |
+| `POST` | `/api/v1/ingest/events` | Receive a run from the [Python SDK](sdk/README.md) |
+| `GET` | `/api/v1/analytics/overview` | Filter by project and UTC start date range |
+| `GET` | `/api/v1/executions` | Filter and paginate executions |
+| `GET` | `/api/v1/executions/filters` | List project and model suggestions |
 | `GET` | `/api/v1/executions/{run_id}` | Get one execution |
 | `GET` | `/api/v1/executions/{run_id}/events` | List events for an execution |
 
-Evaluation and diagnostic report endpoints are grouped under the `evaluations` and `diagnostics` tags in the generated OpenAPI documentation, covering creation and retrieval.
+All paths below use the `/api/v1` prefix and accept an optional `?project=NAME` filter.
+
+| Request | Behavior |
+|---|---|
+| `POST /executions/{run_id}/evaluations` | Save a result. The optional JSON fields are `question`, `answer`, `reference_answer`, `context` and `evaluator`. |
+| `POST /executions/{run_id}/diagnostics` | Check events and the latest saved evaluation. Send `{"explain": true}` to request and save an AI explanation alongside the findings. |
+| `POST /diagnostics/{report_id}/explanation` | Request a one-time AI explanation of a saved report. The original report stays unchanged. |
+| `GET /executions/{run_id}/evaluations` or `GET /executions/{run_id}/diagnostics` | Read saved history in chronological order. |
+| `GET /evaluations` or `GET /diagnostics` | List records with pagination and project-wide statistics. Append the evaluation or report ID to read a single record. |
 
 ---
 
 ## 11. Streamlit Dashboard
 
-| Page | Purpose |
-|---|---|
-| **Agent Playground** | Submit a question, run the agent, and read the actual response. Each submission starts a new recorded run. |
-| **Overview** | Platform health metrics: total, successful and failed executions, success rate, evaluation count and average score, diagnostic report count, with charts. |
-| **Executions** | Run history and per-run details: event timeline, token usage, LLM call latency. |
-| **Failures** | Runs that did not complete successfully. |
-| **Evaluations** | Response evaluation results and scores. |
-| **Diagnostics** | Diagnostic reports, status, and individual findings. |
+The dashboard uses `http://127.0.0.1:8000` by default. Set `AGENTSENTINEL_API_URL` in the dashboard process to use a different server.
 
-The Failures page notes that the executions API does not provide status-filtered totals, so failure counts apply to the currently loaded page only.
+- **Overview** filters whole runs by project and UTC start date. Partial totals show how many model calls reported each metric.
+- **Playground** runs a prompt on one or two configured models. Expand **Connect Your Application** for Python SDK setup.
+- **Monitoring** shows paginated traces. Filter by status, project or model, or search by full run ID. Project and model menus suggest up to 100 values and accept exact names.
+- **Insights** shows saved evaluations and diagnostic reports. Select **Generate report** for local checks. **Explain findings with AI** is an optional provider call.
+
+Read results are cached per session for up to 30 seconds. Use **Refresh data** to see new external runs immediately.
 
 ---
 
 ## 12. Screenshot Gallery
 
-> **Placeholders:** the images below are referenced by relative path and will render once the files are added to `docs/screenshots/`.
+> These screenshots show the earlier dashboard. The current interface combines the same workflows in four sections.
 
 ### Agent Playground
 <img width="1917" height="865" alt="Screenshot 2026-11-10 022719" src="https://github.com/user-attachments/assets/acfcbf56-a484-4e80-9790-598f617ce377" />
@@ -566,7 +602,7 @@ flowchart TD
 | Area | Technology |
 |---|---|
 | Agent orchestration | LangGraph |
-| LLM providers | Groq (ChatGroq); OpenAI, Anthropic, Gemini via LiteLLM |
+| LLM providers | Groq, OpenAI, Anthropic, Gemini via LiteLLM |
 | Backend | FastAPI |
 | Dashboard | Streamlit |
 | Persistence | SQLAlchemy, SQLite |
@@ -581,25 +617,26 @@ flowchart TD
 
 ```bash
 # 1. Clone and enter the project
-git clone <your-repository-url>
+git clone https://github.com/gojo2005/AgentSentinel.git
 cd AgentSentinel
 
 # 2. Create a virtual environment and install dependencies
-python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
+python -m venv venv
+source venv/bin/activate        # Windows: venv\Scripts\activate
 pip install -r requirements.txt
 
-# 3. Configure provider credentials (example)
-export GROQ_API_KEY="your-key"
+# 3. For a new setup, copy .env.example to .env and fill in the desired provider settings.
+# Keep credentials local. Never commit .env.
 
 # 4. Apply database migrations
-alembic upgrade head
+python -m alembic upgrade head
 
-# 5. Start the backend (module path may differ in your project)
-uvicorn app.main:app --reload
+# 5. Run the offline suite
+python -m pytest -q
 
-# 6. Start the dashboard (entry file may differ in your project)
-streamlit run dashboard/app.py
+# 6. Start the backend and dashboard in separate terminals from the project root
+python -m uvicorn app.api.main:app
+python -m streamlit run app/dashboard/main.py
 ```
 
 The Streamlit dashboard runs on `http://localhost:8501` by default, and the backend's interactive API docs are available at `/docs`.
@@ -626,8 +663,9 @@ The Streamlit dashboard runs on `http://localhost:8501` by default, and the back
 - The rule-based evaluator relies on lexical heuristics and is not a semantic or scientifically validated evaluator.
 - LLM-judge results depend on the configured judge model.
 - The weather tool returns simulated data for selected cities.
-- Failure counts on the dashboard apply to the loaded page, because the executions API does not provide status-filtered totals.
-- Estimated cost is currently reported as unavailable.
+- Cost coverage depends on usage data and supported model pricing.
+- The dashboard and read APIs are intended for trusted environments. Project filters organize data and do not enforce access control.
+
 - SQLite suits local and development use; larger deployments would need a different database configuration.
 
 </details>

@@ -273,3 +273,94 @@ def test_duration_diagnostic_uses_failure_detector_selected_duration() -> None:
         for finding in report.findings
     )
     assert report.metadata["total_duration_ms"] == 5_000
+
+
+def test_incomplete_run_and_recovered_tool_failure():
+    run_id = uuid4()
+    events = [make_event(run_id, status="started")]
+    engine = RuleBasedDiagnosticEngine()
+    report = engine.diagnose(run_id, events)
+    assert report.overall_status == "warning"
+    assert find_finding(report.findings, "incomplete_execution")
+    events += [make_event(run_id, event_type="tool_call", status="failure"),
+               make_event(run_id, event_type="run_completed", status="success")]
+    report = engine.diagnose(run_id, events)
+    assert report.overall_status == "warning"
+    assert [finding.category for finding in report.findings] == ["tool_failure"]
+
+
+def test_token_and_latency_limits_include_only_observed_run_measurements(monkeypatch):
+    monkeypatch.setenv("AGENTSENTINEL_MAX_TOKENS", "10")
+    monkeypatch.setenv("AGENTSENTINEL_MAX_LATENCY_MS", "20")
+    run = uuid4()
+    events = [
+        make_event(run, event_type="llm_call", metadata={"token_usage": {
+            "input_tokens": 4, "output_tokens": 6, "total_tokens": 10, "cached_tokens": 2,
+        }}),
+        make_event(run, event_type="llm_call", metadata={"token_usage": {"total_tokens": -10}}),
+        make_event(run, event_type="run_completed", duration_ms=20,
+                   metadata={"token_usage": {"total_tokens": 400}}),
+    ]
+    engine = RuleBasedDiagnosticEngine()
+    report = engine.diagnose(run, events)
+    assert not report.findings and report.metadata["known_total_tokens"] == 10
+    assert "quality was not assessed" in report.summary
+    assert "relevance_score" in report.metadata["unavailable_metrics"]
+    events.insert(1, make_event(run, event_type="llm_call", metadata={
+        "token_usage": {"input_tokens": 1, "output_tokens": 1},
+    }))
+    events[-1].duration_ms = 21
+    report = engine.diagnose(run, events)
+    assert {item.category for item in report.findings} == {"high_token_usage", "high_execution_duration"}
+    assert report.metadata["known_total_tokens"] == 12
+    assert report.metadata["calls_with_total"] == 2
+
+
+def test_quality_thresholds_and_single_metric_deduplication(monkeypatch):
+    from app.evaluation.evaluator import RuleBasedEvaluator
+
+    monkeypatch.setenv("AGENTSENTINEL_MIN_CORRECTNESS", "0.95")
+    monkeypatch.setenv("AGENTSENTINEL_MIN_RELEVANCE", "0.8")
+    monkeypatch.setenv("AGENTSENTINEL_MAX_HALLUCINATION_RISK", "0.5")
+    run = uuid4()
+    engine = RuleBasedDiagnosticEngine()
+    report = engine.diagnose(run, [], make_evaluation(
+        run, relevance_score=0.8, correctness_score=0.9, hallucination_score=0.5,
+    ))
+    assert {f.category for f in report.findings} == {"low_correctness", "high_hallucination"}
+    result = RuleBasedEvaluator().evaluate("red planet", "sun", run)
+    report = engine.diagnose(run, [], result)
+    assert [item.category for item in report.findings] == ["low_relevance"]
+    assert "overall_score" in str(report.findings[0].evidence)
+
+
+def test_grouped_failures_only_suggest_causes_supported_by_errors():
+    run = uuid4()
+    repeated = [make_event(run, event_type="llm_call", status="failure", error="TimeoutError")
+                for _ in range(2)]
+    report = RuleBasedDiagnosticEngine().diagnose(run, [
+        *repeated, make_event(run, event_type="tool_call", status="failure"),
+        make_event(run, event_type="run_failed", status="failure"),
+    ])
+    assert len(report.findings) == 3
+    llm = find_finding(report.findings, "llm_failure")
+    assert len(llm.evidence) == 1 and "timeout" in llm.likely_cause
+    assert find_finding(report.findings, "tool_failure").likely_cause is None
+    assert "TimeoutError" not in str(find_finding(report.findings, "run_failure").evidence)
+
+
+def test_legacy_division_failure_and_distinct_tool_errors():
+    run = uuid4()
+    events = [make_event(run, event_type="tool_call", status="failure", tool_name=tool, error=message,
+                         input={"expression": expr}) for tool, message, expr in [
+        ("calculator", "Tool execution returned an error.", "10 / 0"),
+        ("calculator", "ZeroDivisionError: private text", None),
+        ("calculator", "Tool execution returned an error.", "10 / 0.5"),
+        ("mock_weather", "Unsupported city: private text", None),
+    ]]
+    report = RuleBasedDiagnosticEngine().diagnose(run, events)
+    tools = [f for f in report.findings if f.category == "tool_failure"]
+    assert len(tools) == 3 and "private text" not in str(report)
+    assert tools[0].metadata == {"error_category": "division_by_zero", "failed_events": 2}
+    assert tools[1].likely_cause is None
+    assert tools[2].metadata["error_category"] == "unsupported_city"

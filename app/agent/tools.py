@@ -5,7 +5,7 @@ import math
 import re
 from pathlib import Path
 
-from langchain_core.tools import tool
+from langchain_core.tools import ToolException, tool
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -22,9 +22,9 @@ def _evaluate_arithmetic(node: ast.AST) -> int | float:
     if isinstance(node, ast.Constant):
         value = node.value
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError("Only integer and decimal numbers are supported.")
+            raise ToolException("Error: Only integer and decimal numbers are supported.")
         if isinstance(value, float) and not math.isfinite(value):
-            raise ValueError("The expression must use finite numbers.")
+            raise ToolException("Error: The expression must use finite numbers.")
         return value
 
     if isinstance(node, ast.UnaryOp):
@@ -33,7 +33,7 @@ def _evaluate_arithmetic(node: ast.AST) -> int | float:
             return value
         if isinstance(node.op, ast.USub):
             return -value
-        raise ValueError("Only unary plus and minus are supported.")
+        raise ToolException("Error: Only unary plus and minus are supported.")
 
     if isinstance(node, ast.BinOp):
         left = _evaluate_arithmetic(node.left)
@@ -49,23 +49,23 @@ def _evaluate_arithmetic(node: ast.AST) -> int | float:
             result = left / right
         elif isinstance(node.op, ast.Pow):
             if abs(right) > _MAX_EXPONENT_MAGNITUDE:
-                raise ValueError(
-                    f"Exponents must be between -{_MAX_EXPONENT_MAGNITUDE} "
+                raise ToolException(
+                    f"Error: Exponents must be between -{_MAX_EXPONENT_MAGNITUDE} "
                     f"and {_MAX_EXPONENT_MAGNITUDE}."
                 )
             result = left**right
         else:
-            raise ValueError("That arithmetic operation is not supported.")
+            raise ToolException("Error: That arithmetic operation is not supported.")
 
         if isinstance(result, complex):
-            raise ValueError("Complex-number results are not supported.")
+            raise ToolException("Error: Complex-number results are not supported.")
         if isinstance(result, int) and result.bit_length() > _MAX_INTEGER_BITS:
-            raise ValueError("The result is too large.")
+            raise ToolException("Error: The result is too large.")
         if isinstance(result, float) and not math.isfinite(result):
-            raise ValueError("The result is too large or not a finite number.")
+            raise ToolException("Error: The result is too large or not a finite number.")
         return result
 
-    raise ValueError("Only numbers and basic arithmetic operations are supported.")
+    raise ToolException("Error: Only numbers and basic arithmetic operations are supported.")
 
 
 @tool
@@ -77,21 +77,21 @@ def calculator(expression: str) -> str:
     """
     expression = expression.strip()
     if not expression:
-        return "Error: Please provide a mathematical expression."
+        raise ToolException("Error: Please provide a mathematical expression.")
     if len(expression) > _MAX_EXPRESSION_LENGTH:
-        return f"Error: Expressions must be {_MAX_EXPRESSION_LENGTH} characters or fewer."
+        raise ToolException(f"Error: Expressions must be {_MAX_EXPRESSION_LENGTH} characters or fewer.")
 
     try:
         syntax_tree = ast.parse(expression, mode="eval")
         result = _evaluate_arithmetic(syntax_tree.body)
     except SyntaxError:
-        return "Error: The expression has invalid syntax."
+        raise ToolException("Error: The expression has invalid syntax.")
     except ZeroDivisionError:
-        return "Error: Division by zero is not allowed."
+        raise ToolException("Error: Division by zero is not allowed.")
     except RecursionError:
-        return "Error: The expression is nested too deeply."
-    except (OverflowError, ValueError) as error:
-        return f"Error: {error}"
+        raise ToolException("Error: The expression is nested too deeply.")
+    except (OverflowError, ValueError):
+        raise ToolException("Error: The expression could not be evaluated.") from None
 
     return f"{expression} = {result}"
 
@@ -105,16 +105,13 @@ def knowledge_base_search(query: str) -> str:
     """
     keywords = set(re.findall(r"\w+", query.casefold()))
     if not keywords:
-        return "Please provide one or more keywords to search for."
+        raise ToolException("Please provide one or more keywords to search for.")
 
     if not _KNOWLEDGE_BASE_DIRECTORY.is_dir():
-        return (
-            "Knowledge base directory not found: "
-            f"{_KNOWLEDGE_BASE_DIRECTORY}"
-        )
+        raise ToolException("Knowledge base directory not found.")
 
     matches: list[tuple[int, str, list[str]]] = []
-    read_errors: list[str] = []
+    read_errors = 0
 
     try:
         documents = sorted(
@@ -122,8 +119,8 @@ def knowledge_base_search(query: str) -> str:
             for path in _KNOWLEDGE_BASE_DIRECTORY.rglob("*")
             if path.is_file() and path.suffix.casefold() in {".txt", ".md"}
         )
-    except OSError as error:
-        return f"Could not list knowledge base documents: {error}"
+    except OSError:
+        raise ToolException("Could not list knowledge base documents.") from None
 
     for document_path in documents:
         try:
@@ -131,8 +128,8 @@ def knowledge_base_search(query: str) -> str:
                 encoding="utf-8",
                 errors="replace",
             )
-        except OSError as error:
-            read_errors.append(f"{document_path.name}: {error}")
+        except OSError:
+            read_errors += 1
             continue
 
         matching_lines = [
@@ -162,9 +159,9 @@ def knowledge_base_search(query: str) -> str:
     if not matches:
         message = "No matching documents found."
         if not documents:
-            message = "No .txt or .md documents found in the knowledge base."
+            raise ToolException("No .txt or .md documents found in the knowledge base.")
         if read_errors:
-            message += "\nCould not read: " + "; ".join(read_errors)
+            raise ToolException("Could not read all knowledge base documents.")
         return message
 
     matches.sort(key=lambda match: (-match[0], match[1].casefold()))
@@ -177,7 +174,7 @@ def knowledge_base_search(query: str) -> str:
             result_lines.append("  Filename matched; no matching text line found.")
 
     if read_errors:
-        result_lines.append("Some documents could not be read: " + "; ".join(read_errors))
+        result_lines.append(f"Skipped {read_errors} unreadable documents.")
     return "\n".join(result_lines)
 
 
@@ -202,7 +199,7 @@ def mock_weather(city: str) -> str:
         supported_cities = ", ".join(
             city_name.title() for city_name in _SIMULATED_WEATHER
         )
-        return (
+        raise ToolException(
             f"Unsupported city: {city.strip() or '(empty)'}. "
             f"Supported cities are: {supported_cities}."
         )
@@ -213,3 +210,8 @@ def mock_weather(city: str) -> str:
         f"{temperature} degrees C, {humidity}% humidity, {conditions}. "
         "This is simulated data, not real-time weather."
     )
+
+# LangChain returns the same friendly text for direct calls and marks the
+# corresponding ToolMessage as an error when invoked by the graph.
+for _tool in (calculator, knowledge_base_search, mock_weather):
+    _tool.handle_tool_error = True

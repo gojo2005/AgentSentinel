@@ -22,7 +22,7 @@ class FakeChatModel:
         return self
 
 
-def test_groq_is_the_default_and_uses_chat_groq(
+def test_groq_is_the_default_and_uses_litellm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("AGENTSENTINEL_LLM_PROVIDER", raising=False)
@@ -32,11 +32,11 @@ def test_groq_is_the_default_and_uses_chat_groq(
     model = FakeChatModel()
     captured: list[dict[str, object]] = []
 
-    def create_chat_groq(**kwargs: object) -> FakeChatModel:
+    def create_groq_adapter(**kwargs: object) -> FakeChatModel:
         captured.append(kwargs)
         return model
 
-    monkeypatch.setattr(model_factory, "ChatGroq", create_chat_groq)
+    monkeypatch.setattr(model_factory, "ChatLiteLLM", create_groq_adapter)
 
     selection = model_factory.create_chat_model(tools)
 
@@ -45,10 +45,11 @@ def test_groq_is_the_default_and_uses_chat_groq(
     assert selection.model_name == "configured-groq-model"
     assert captured == [
         {
-            "model": "configured-groq-model",
+            "model": "groq/configured-groq-model",
             "api_key": "test-groq-key",
             "temperature": 0,
-            "timeout": model_factory._LLM_REQUEST_TIMEOUT_SECONDS,
+            "request_timeout": model_factory._LLM_REQUEST_TIMEOUT_SECONDS,
+            "max_retries": 0,
         }
     ]
     assert model.bound_tools == tools
@@ -95,8 +96,10 @@ def test_litellm_providers_use_chat_litellm_and_bind_tools(
     assert captured == [
         {
             "model": model_name,
+            "api_key": "test-provider-key",
             "temperature": 0,
             "request_timeout": model_factory._LLM_REQUEST_TIMEOUT_SECONDS,
+            "max_retries": 0,
         }
     ]
     assert model.bound_tools == tools
@@ -149,11 +152,6 @@ def test_missing_provider_credentials_raise_safe_configuration_error(
     monkeypatch.setenv("LITELLM_MODEL", f"{provider}/configured-model")
     for credential_name in credential_names:
         monkeypatch.delenv(credential_name, raising=False)
-    monkeypatch.setattr(
-        model_factory,
-        "ChatGroq",
-        lambda **_: pytest.fail("ChatGroq should not be constructed"),
-    )
     monkeypatch.setattr(
         model_factory,
         "ChatLiteLLM",

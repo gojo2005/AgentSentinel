@@ -10,6 +10,7 @@ from app.core.workflow_errors import (
     log_workflow_failure,
 )
 from app.diagnostics.diagnostic_engine import RuleBasedDiagnosticEngine
+from app.diagnostics.explanation import explain_report
 from app.diagnostics.schemas import DiagnosticReport
 from app.storage.diagnostic_repository import DiagnosticReportRepository
 from app.storage.event_repository import ExecutionEventRepository
@@ -31,7 +32,9 @@ class DiagnosticService:
         self._reports = DiagnosticReportRepository(session)
         self._diagnostic_engine = diagnostic_engine or RuleBasedDiagnosticEngine()
 
-    def diagnose_run(self, run_id: UUID) -> DiagnosticReport:
+    def diagnose_run(
+        self, run_id: UUID, *, explain: bool = False, project: str | None = None,
+    ) -> DiagnosticReport:
         """Diagnose a known run using its latest evaluation when available."""
         try:
             events = self._events.get_by_run_id(run_id)
@@ -41,16 +44,11 @@ class DiagnosticService:
                 "Diagnostics could not be completed.",
                 correlation_id,
             ) from error
-        if not events:
+        if not events or (project and events[0].project != project):
             raise ExecutionNotFoundError("Execution not found.")
 
         try:
-            evaluations = self._evaluations.get_by_run_id(run_id)
-            evaluation = max(
-                evaluations,
-                key=lambda result: (result.timestamp, str(result.evaluation_id)),
-                default=None,
-            )
+            evaluation = self._evaluations.latest_for_run(run_id)
             if evaluation is not None and evaluation.run_id != run_id:
                 raise ValueError("Evaluation result belongs to another run.")
             report = self._diagnostic_engine.diagnose(
@@ -60,6 +58,8 @@ class DiagnosticService:
             )
             if report.run_id != run_id:
                 raise ValueError("Diagnostic report belongs to another run.")
+            if explain is True:
+                report.metadata["ai_explanation"] = explain_report(report).model_dump(mode="json")
             return self._reports.save(report)
         except Exception as error:
             correlation_id = log_workflow_failure("diagnostic_generation", error)

@@ -1,12 +1,19 @@
 """Response schemas for persisted execution history."""
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, StringConstraints
 
-from app.monitoring.schemas import ExecutionEvent
+from app.monitoring.schemas import ExecutionEvent, PLAYGROUND_PROJECT
+
+ProjectFilter = Annotated[str, StringConstraints(min_length=1, max_length=64)] | None
+
+
+class ExecutionFilters(BaseModel):
+    projects: list[str]
+    models: list[str]
 
 
 class ExecutionSummary(BaseModel):
@@ -14,6 +21,7 @@ class ExecutionSummary(BaseModel):
 
     run_id: UUID
     agent_name: str
+    project: str = PLAYGROUND_PROJECT
     started_at: datetime
     completed_at: datetime | None
     status: Literal["completed", "failed", "running"]

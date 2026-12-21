@@ -1,7 +1,6 @@
 """Endpoints for reading persisted agent execution history."""
 
-from collections import defaultdict
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -10,12 +9,14 @@ from sqlalchemy.orm import Session
 from app.api.schemas.execution import (
     ExecutionDetailResponse,
     ExecutionEventsResponse,
+    ExecutionFilters,
     ExecutionListResponse,
     ExecutionSummary,
 )
 from app.detection.failure_detector import FailureDetector
 from app.monitoring.schemas import ExecutionEvent
 from app.storage.database import get_db
+from app.storage.execution_queries import execution_filters, execution_page
 from app.storage.event_repository import ExecutionEventRepository
 
 router = APIRouter(prefix="/executions", tags=["executions"])
@@ -55,18 +56,10 @@ def _build_execution_summary(
     status = status_by_analysis.get(analysis["overall_status"], "running")
     completed_at = terminal_event.timestamp if terminal_event is not None else None
     duration_ms = analysis["total_duration_ms"]
-    if (
-        duration_ms is None
-        and completed_at is not None
-        and completed_at >= started_event.timestamp
-    ):
-        duration_ms = (
-            completed_at - started_event.timestamp
-        ).total_seconds() * 1000
-
     return ExecutionSummary(
         run_id=next(iter(run_ids)),
         agent_name=started_event.agent_name,
+        project=started_event.project,
         started_at=started_event.timestamp,
         completed_at=completed_at,
         status=status,
@@ -91,28 +84,26 @@ def list_executions(
     session: DatabaseSession,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
+    status: Literal["completed", "failed", "running", "incomplete"] | None = None,
+    provider: Annotated[str | None, Query(min_length=1, max_length=100)] = None,
+    model: Annotated[str | None, Query(min_length=1, max_length=255)] = None,
+    project: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+    run_id: UUID | None = None,
 ) -> ExecutionListResponse:
-    """List distinct executions, newest first, with pagination."""
-    events = ExecutionEventRepository(session).get_all()
-    events_by_run: dict[UUID, list[ExecutionEvent]] = defaultdict(list)
-    for event in events:
-        events_by_run[event.run_id].append(event)
-
-    summaries = [
-        _build_execution_summary(run_events)
-        for run_events in events_by_run.values()
-    ]
-    summaries.sort(
-        key=lambda summary: (summary.started_at, str(summary.run_id)),
-        reverse=True,
-    )
-
+    """Filter before paging. Running includes all runs without a confirmed outcome."""
+    summaries, total = execution_page(session, limit, offset, status, provider, model, project, run_id)
     return ExecutionListResponse(
-        items=summaries[offset : offset + limit],
-        total=len(summaries),
+        items=[ExecutionSummary.model_validate(row) for row in summaries],
+        total=total,
         limit=limit,
         offset=offset,
     )
+
+
+@router.get("/filters", response_model=ExecutionFilters)
+def list_execution_filters(session: DatabaseSession) -> ExecutionFilters:
+    """Return up to 100 distinct suggestions per filter without fetching traces."""
+    return ExecutionFilters(**execution_filters(session))
 
 
 @router.get("/{run_id}", response_model=ExecutionDetailResponse)

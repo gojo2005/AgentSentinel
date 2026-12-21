@@ -1,16 +1,16 @@
 """Provider-aware construction of tool-bound chat models."""
 
 import os
+import re
 from dataclasses import dataclass
 from typing import Any, Sequence
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, AnyMessage
 from langchain_core.runnables import Runnable
-from langchain_groq import ChatGroq
-from langchain_litellm import ChatLiteLLM
 
 from core.config import get_llm_provider
+from langchain_litellm import ChatLiteLLM
 
 
 _LLM_REQUEST_TIMEOUT_SECONDS = 60.0
@@ -25,91 +25,144 @@ class ChatModelSelection:
     model_name: str
 
 
-_LITELLM_PROVIDERS = {
-    "openai": ("OpenAI", "openai/", "OPENAI_API_KEY"),
-    "anthropic": ("Anthropic", "anthropic/", "ANTHROPIC_API_KEY"),
-    "gemini": ("Gemini", "gemini/", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
+# The public ID is the exact LiteLLM route. Keep historical Groq event names.
+_PROVIDERS = {
+    "groq": ("Groq", ("GROQ_API_KEY",)),
+    "gemini": ("Gemini", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
+    "openai": ("OpenAI", ("OPENAI_API_KEY",)),
+    "anthropic": ("Anthropic", ("ANTHROPIC_API_KEY",)),
 }
+_ALLOWED_MODELS = (
+    "groq/openai/gpt-oss-20b",
+    "groq/openai/gpt-oss-120b",
+    "gemini/gemini-3.5-flash-lite",
+    "gemini/gemini-3.1-flash-lite",
+    "openai/gpt-4.1-mini",
+    "anthropic/claude-haiku-4-5",
+)
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """Public model metadata only. Never place credentials into graph state."""
+
+    id: str
+
+    @property
+    def provider(self) -> str:
+        return _PROVIDERS[self.id.split("/", 1)[0]][0]
+
+    @property
+    def model(self) -> str:
+        return self.id.removeprefix("groq/")
+
+    @property
+    def credential_names(self) -> tuple[str, ...]:
+        return _PROVIDERS[self.id.split("/", 1)[0]][1]
+
+    def configured(self) -> bool:
+        return bool(_credential(self))
+
+
+def _credential(spec: ModelSpec) -> str | None:
+    for name in spec.credential_names:
+        value = os.getenv(name, "").strip()
+        if value:
+            return value
+    return None
+
+
+class ModelConfigurationError(ValueError):
+    """A backend setting is missing or incompatible with the selected model."""
+
+
+def default_model() -> ModelSpec:
+    """The operator-configured default is also an allowed model for this server."""
+    provider = get_llm_provider()
+    if provider not in _PROVIDERS:
+        raise ModelConfigurationError("Unsupported AGENTSENTINEL_LLM_PROVIDER.")
+    setting = "GROQ_MODEL" if provider == "groq" else "LITELLM_MODEL"
+    name = os.getenv(setting, "").strip()
+    if not name or not re.fullmatch(r"[A-Za-z0-9_.:-]+(?:/[A-Za-z0-9_.:-]+)*", name):
+        raise ModelConfigurationError(f"Missing or invalid {setting}.")
+    if provider == "groq":
+        name = "groq/" + name.removeprefix("groq/")
+    if not name.startswith(provider + "/"):
+        raise ModelConfigurationError(f"{setting} must use {provider}/<model>.")
+    return ModelSpec(name)
 
 
 def get_model_identity() -> tuple[str, str | None]:
-    """Return the configured provider and model name without reading secrets."""
-    provider = get_llm_provider()
-    model_setting = "GROQ_MODEL" if provider == "groq" else "LITELLM_MODEL"
-    model_name = os.getenv(model_setting)
-    if model_name is not None:
-        model_name = model_name.strip() or None
-
-    if provider == "groq":
-        return "Groq", model_name
-    if provider in _LITELLM_PROVIDERS:
-        return _LITELLM_PROVIDERS[provider][0], model_name
-    return provider, model_name
+    """Identify the attempted default even if model configuration is incomplete."""
+    try:
+        spec = default_model()
+    except ModelConfigurationError:
+        provider = _PROVIDERS.get(get_llm_provider())
+        return (provider[0] if provider else "Unknown"), None
+    return spec.provider, spec.model
 
 
-def _required_setting(name: str, provider: str) -> str:
-    """Read one required environment setting without exposing its value."""
-    value = os.getenv(name, "").strip()
-    if not value:
-        raise ValueError(
-            f"{name} is required when the {provider} provider is selected."
-        )
-    return value
+def supported_models() -> list[ModelSpec]:
+    """List local choices without contacting providers or loading models."""
+    choices = [ModelSpec(name) for name in _ALLOWED_MODELS]
+    try:
+        default = default_model()
+    except ModelConfigurationError:
+        return choices
+    if default not in choices:
+        choices.append(default)
+    return choices
 
 
-def _required_credential(names: str | tuple[str, ...], provider: str) -> None:
-    """Require one provider credential without returning or logging its value."""
-    credential_names = (names,) if isinstance(names, str) else names
-    if any(os.getenv(name, "").strip() for name in credential_names):
-        return
-    required_names = " or ".join(credential_names)
-    raise ValueError(
-        f"{required_names} is required when the {provider} provider is selected."
+def resolve_model(model: str, provider: str | None = None) -> ModelSpec:
+    """Resolve a public ID or a provider-qualified native name before execution."""
+    for spec in supported_models():
+        if provider and provider.casefold() != spec.provider.casefold():
+            continue
+        if model == spec.id or (provider and model == spec.model):
+            return spec
+    raise ValueError("Unsupported provider or model.")
+
+
+def create_unbound_chat_model(spec: ModelSpec | None = None) -> tuple[BaseChatModel, str, str]:
+    """Use the same LiteLLM SDK adapter for structured output and agent tools."""
+    spec = spec or default_model()
+    key = _credential(spec)
+    if not key:
+        names = " or ".join(spec.credential_names)
+        raise ModelConfigurationError(f"{names} is required for {spec.provider}.")
+    chat_model = ChatLiteLLM(
+        model=spec.id,
+        api_key=key,
+        temperature=0,
+        request_timeout=_LLM_REQUEST_TIMEOUT_SECONDS,
+        max_retries=0,
     )
+    return chat_model, spec.provider, spec.model
 
 
-def create_unbound_chat_model() -> tuple[BaseChatModel, str, str]:
-    """Build the configured provider model without binding tools."""
-    provider = get_llm_provider()
-    provider_name, model_name = get_model_identity()
-
-    if provider == "groq":
-        model_name = _required_setting("GROQ_MODEL", provider_name)
-        api_key = _required_setting("GROQ_API_KEY", provider_name)
-        chat_model = ChatGroq(
-            model=model_name,
-            api_key=api_key,
-            temperature=0,
-            timeout=_LLM_REQUEST_TIMEOUT_SECONDS,
-        )
-    elif provider in _LITELLM_PROVIDERS:
-        provider_name, model_prefix, credential_name = _LITELLM_PROVIDERS[provider]
-        model_name = _required_setting("LITELLM_MODEL", provider_name)
-        if not model_name.startswith(model_prefix) or model_name == model_prefix:
-            raise ValueError(
-                f"LITELLM_MODEL must use the LiteLLM '{model_prefix}<model>' "
-                f"identifier format for {provider_name}."
-            )
-        _required_credential(credential_name, provider_name)
-        chat_model = ChatLiteLLM(
-            model=model_name,
-            temperature=0,
-            request_timeout=_LLM_REQUEST_TIMEOUT_SECONDS,
-        )
-    else:
-        raise ValueError(
-            "Unsupported AGENTSENTINEL_LLM_PROVIDER. Choose groq, openai, "
-            "anthropic, or gemini."
-        )
-
-    return chat_model, provider_name, model_name
-
-
-def create_chat_model(tools: Sequence[Any]) -> ChatModelSelection:
-    """Build the configured provider model, bind tools, and return its identity."""
-    chat_model, provider_name, model_name = create_unbound_chat_model()
+def create_chat_model(tools: Sequence[Any], spec: ModelSpec | None = None) -> ChatModelSelection:
+    """Bind tools after resolving the per-run provider on the backend."""
+    chat_model, provider_name, model_name = create_unbound_chat_model(spec)
     return ChatModelSelection(
         model=chat_model.bind_tools(list(tools)),
         provider=provider_name,
         model_name=model_name,
     )
+
+
+def invocation_messages(messages: list[AnyMessage], provider: str) -> list[AnyMessage]:
+    """Keep Gemini signatures when ChatLiteLLM serializes prior tool calls.
+
+    Its normalized tool calls omit provider-specific fields. On a copy only,
+    let the adapter use the original raw calls retained in additional_kwargs.
+    LangGraph still sees the parsed tool calls on the original message.
+    """
+    if provider != "Gemini":
+        return messages
+    return [
+        msg.model_copy(update={"tool_calls": []})
+        if isinstance(msg, AIMessage) and msg.tool_calls and msg.additional_kwargs.get("tool_calls")
+        else msg
+        for msg in messages
+    ]

@@ -13,31 +13,10 @@ class EvaluationAggregator:
         results: list[EvaluationResult],
     ) -> EvaluationSummary:
         """Return averages, pass rate, and evaluator counts for the results."""
-        correctness_scores = [
-            result.correctness_score
-            for result in results
-            if result.correctness_score is not None
-        ]
-        relevance_scores = [
-            result.relevance_score
-            for result in results
-            if result.relevance_score is not None
-        ]
-        context_relevance_scores = [
-            result.context_relevance_score
-            for result in results
-            if result.context_relevance_score is not None
-        ]
-        hallucination_scores = [
-            result.hallucination_score
-            for result in results
-            if result.hallucination_score is not None
-        ]
-        overall_scores = [
-            result.overall_score
-            for result in results
-            if result.overall_score is not None
-        ]
+        def average(field: str) -> float | None:
+            values = [score for result in results if (score := getattr(result, field)) is not None]
+            return sum(values) / len(values) if values else None
+
         pass_results = [
             result.passed
             for result in results
@@ -46,13 +25,12 @@ class EvaluationAggregator:
 
         return EvaluationSummary(
             total_evaluations=len(results),
-            average_correctness_score=self._average(correctness_scores),
-            average_relevance_score=self._average(relevance_scores),
-            average_context_relevance_score=self._average(
-                context_relevance_scores
-            ),
-            average_hallucination_score=self._average(hallucination_scores),
-            average_overall_score=self._average(overall_scores),
+            average_correctness_score=average("correctness_score"),
+            average_relevance_score=average("relevance_score"),
+            average_context_relevance_score=average("context_relevance_score"),
+            average_faithfulness_score=average("faithfulness_score"),
+            average_hallucination_score=average("hallucination_score"),
+            average_overall_score=average("overall_score"),
             pass_rate=(
                 sum(passed is True for passed in pass_results) / len(pass_results)
                 if pass_results
@@ -60,8 +38,3 @@ class EvaluationAggregator:
             ),
             evaluator_breakdown=dict(Counter(result.evaluator for result in results)),
         )
-
-    @staticmethod
-    def _average(values: list[float]) -> float | None:
-        """Return the arithmetic mean, or None when no metric values exist."""
-        return sum(values) / len(values) if values else None

@@ -10,10 +10,11 @@ from core.config import DATABASE_URL
 if DATABASE_URL.startswith("sqlite"):
     engine = create_engine(
         DATABASE_URL,
+        hide_parameters=True,
         connect_args={"check_same_thread": False},
     )
 else:
-    engine = create_engine(DATABASE_URL)
+    engine = create_engine(DATABASE_URL, hide_parameters=True)
 
 SessionLocal = sessionmaker(
     bind=engine,

@@ -1,5 +1,6 @@
 """In-memory storage for normalized AgentSentinel execution events."""
 
+import logging
 from typing import Any, Literal
 from uuid import UUID
 
@@ -7,13 +8,20 @@ from app.monitoring.interfaces import EventSink
 from app.monitoring.schemas import ExecutionEvent
 
 
+_log = logging.getLogger("agentsentinel.monitoring")
+
+
 class EventLogger:
     """Create and keep execution events in memory for the current process."""
 
-    def __init__(self, sink: EventSink | None = None) -> None:
+    def __init__(
+        self, sink: EventSink | None = None, *, best_effort: bool = False
+    ) -> None:
         """Create an empty event collection with an optional event sink."""
         self._events: list[ExecutionEvent] = []
         self._sink = sink
+        self._best_effort = best_effort
+        self.persistence_failures = 0
 
     def log_event(
         self,
@@ -54,7 +62,16 @@ class EventLogger:
         )
         self._events.append(event)
         if self._sink is not None:
-            self._sink.write_event(event)
+            try:
+                self._sink.write_event(event)
+            except Exception as error:
+                self.persistence_failures += 1
+                _log.error(
+                    "Event persistence failed run_id=%s event_id=%s exception_type=%s",
+                    event.run_id, event.event_id, type(error).__name__,
+                )
+                if not self._best_effort:
+                    raise
         return event
 
     def get_events(self, run_id: UUID | None = None) -> list[ExecutionEvent]:

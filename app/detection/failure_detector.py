@@ -1,5 +1,6 @@
 """Provider-independent analysis of AgentSentinel execution events."""
 
+import math
 from collections import defaultdict
 from typing import Any
 from uuid import UUID
@@ -65,6 +66,8 @@ class FailureDetector:
                 for event in reversed(events)
                 if event.event_type in {"run_completed", "run_failed"}
                 and event.duration_ms is not None
+                and math.isfinite(event.duration_ms)
+                and event.duration_ms >= 0
             ),
             None,
         )

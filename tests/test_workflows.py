@@ -370,8 +370,8 @@ def test_diagnostic_workflow_rejects_mismatched_evaluation_run_id(
     service = DiagnosticService(session)
     monkeypatch.setattr(
         service._evaluations,
-        "get_by_run_id",
-        lambda requested_run_id: [mismatched_result],
+        "latest_for_run",
+        lambda requested_run_id: mismatched_result,
     )
 
     with pytest.raises(DiagnosticFailedError):
@@ -480,3 +480,37 @@ def test_nested_error_data_is_recursively_redacted() -> None:
     assert "confidential-token" not in str(redacted)
     assert "super-secret" not in str(redacted)
     assert "request failed" in str(redacted)
+
+
+@pytest.mark.parametrize("final", [None, "[REDACTED]", "   "])
+def test_intermediate_text_cannot_replace_missing_final_answer(session, final):
+    from app.evaluation.service import InsufficientEvaluationData
+
+    run = uuid4()
+    repo = ExecutionEventRepository(session)
+    for kind, status, content in (
+        ("run_started", "started", None), ("llm_call", "success", "Draft"),
+        ("tool_call", "success", "Raw result"), ("run_completed", "success", final),
+    ):
+        repo.save(ExecutionEvent(
+            run_id=run, agent_name="test", event_type=kind, status=status,
+            input={"question": "Question"} if kind == "run_started" else None, output=content,
+        ))
+    with pytest.raises(InsufficientEvaluationData):
+        EvaluationService(session).evaluate_run(run)
+    assert EvaluationResultRepository(session).get_by_run_id(run) == []
+
+
+def test_legacy_metadata_is_not_reinterpreted_as_new_metrics_or_causes(session):
+    run = uuid4()
+    results = EvaluationResultRepository(session)
+    old = make_evaluation(run)
+    old.metadata["faithfulness_score"] = 0.93
+    assert results.save(old) == old
+    assert results.statistics()["evaluation_averages"]["faithfulness_score"] is None
+    persist_run(session, run, failed=True)
+    from app.diagnostics.diagnostic_engine import RuleBasedDiagnosticEngine
+
+    report = RuleBasedDiagnosticEngine().diagnose(run, ExecutionEventRepository(session).get_by_run_id(run))
+    report.findings[0].metadata["likely_cause"] = {"custom": True}
+    assert DiagnosticReportRepository(session).save(report) == report

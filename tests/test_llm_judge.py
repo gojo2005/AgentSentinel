@@ -70,7 +70,7 @@ def evaluate_response(
 def test_valid_evaluation_with_context_returns_all_scores(
     valid_scores: dict[str, Any],
 ) -> None:
-    result = evaluate_response(valid_scores, context="Paris is in France.")
+    result = evaluate_response(valid_scores, reference_answer="Paris", context="Paris is in France.")
 
     assert result.correctness_score == 0.9
     assert result.relevance_score == 0.8
@@ -95,14 +95,15 @@ def test_overall_score_excludes_unavailable_context_relevance(
 
     result = evaluate_response(response)
 
-    expected_score = (0.9 + 0.8 + (1 - 0.2)) / 3 * 100
+    assert result.correctness_score is result.hallucination_score is result.faithfulness_score is None
+    expected_score = 0.8 * 100
     assert result.overall_score == pytest.approx(expected_score)
 
 
 def test_overall_score_inverts_hallucination_score(
     valid_scores: dict[str, Any],
 ) -> None:
-    result = evaluate_response(valid_scores, context="Paris is in France.")
+    result = evaluate_response(valid_scores, reference_answer="Paris", context="Paris is in France.")
 
     expected_score = (0.9 + 0.8 + 0.7 + (1 - 0.2)) / 4 * 100
     assert result.overall_score == pytest.approx(expected_score)
@@ -181,3 +182,83 @@ def test_successful_result_uses_llm_judge_evaluator_name(
     result = evaluate_response(valid_scores)
 
     assert result.evaluator == "llm_judge"
+
+
+def test_judge_records_usage_separately_with_raw_response(valid_scores):
+    from langchain_core.language_models import BaseChatModel
+    from langchain_core.messages import AIMessage
+
+    class OfflineJudge(BaseChatModel):
+        @property
+        def _llm_type(self):
+            return "offline"
+
+        def _generate(self, *args, **kwargs):
+            raise AssertionError("No live execution allowed")
+
+        def with_structured_output(self, schema, **kwargs):
+            assert kwargs["include_raw"]
+            return FakeStructuredModel({
+                "parsed": valid_scores,
+                "raw": AIMessage(content="", usage_metadata={
+                    "input_tokens": 8, "output_tokens": 3, "total_tokens": 11
+                }),
+            })
+
+    result = LLMJudge(OfflineJudge()).evaluate("Question", "Answer", uuid4())
+    assert result.metadata["token_usage"]["total_tokens"] == 11
+    assert result.metadata["estimated_cost"]["amount_usd"] is None
+    assert result.metadata["duration_ms"] >= 0
+
+
+@pytest.mark.parametrize("provider, model", [
+    ("groq", "openai/gpt-oss-20b"),
+    ("gemini", "gemini/gemini-3.5-flash-lite"),
+])
+def test_litellm_structured_judge_keeps_raw_accounting(monkeypatch, valid_scores, provider, model):
+    """Exercise the actual LangChain JSON parser, stopping at the SDK call."""
+    import json
+    import litellm
+
+    monkeypatch.setenv("AGENTSENTINEL_LLM_PROVIDER", provider)
+    monkeypatch.setenv("GROQ_MODEL" if provider == "groq" else "LITELLM_MODEL", model)
+    monkeypatch.setenv(provider.upper() + "_API_KEY", "offline-only")
+
+    def complete(**params):
+        assert params["model"] == ("groq/" + model if provider == "groq" else model)
+        assert not params.get("tools")
+        assert params["response_format"]["type"] == "json_object"
+        return litellm.ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": json.dumps(valid_scores)}}],
+            usage={"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11},
+        )
+
+    monkeypatch.setattr(litellm, "completion", complete)
+    result = LLMJudge().evaluate("Question", "Answer", uuid4(), context="Context")
+    assert result.feedback == valid_scores["feedback"]
+    assert result.metadata["token_usage"]["total_tokens"] == 11
+    assert result.metadata["model"] == model
+
+
+def test_new_judge_scores_use_only_supported_dimensions():
+    scores = dict(relevance_score=0.9, correctness_score=0.8, context_relevance_score=0.4,
+                  faithfulness_score=0.25, feedback="Check the answer against the passage.")
+    result = evaluate_response(scores, context="Supporting passage")
+    assert result.faithfulness_score == 0.25 and result.hallucination_score == 0.75
+    assert result.correctness_score is None
+    assert result.overall_score == pytest.approx(100 * (0.9 + 0.4 + 0.25) / 3)
+    no_context = evaluate_response(scores, reference_answer="Paris")
+    assert no_context.hallucination_score is no_context.faithfulness_score is None
+    assert no_context.context_relevance_score is None
+    assert no_context.overall_score == pytest.approx(85)
+    with pytest.raises(ValueError, match="Unexpected"):
+        evaluate_response({**scores, "hallucination_score": 0.75})
+
+
+def test_judge_does_not_score_redacted_evidence_or_force_unknown_relevance(valid_scores):
+    result = evaluate_response(
+        {**valid_scores, "relevance_score": None},
+        reference_answer="[REDACTED]", context="[REDACTED]",
+    )
+    assert result.overall_score is result.passed is None
+    assert result.metadata["scored_dimensions"] == []

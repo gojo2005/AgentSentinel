@@ -1,12 +1,19 @@
 """Persistence operations for normalized execution events."""
 
+import math
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.monitoring.schemas import ExecutionEvent
+from app.storage.execution_queries import project_run_ids
 from app.storage.models import ExecutionEventORM
+
+
+class EventConflict(ValueError):
+    """An external batch attempted to reuse an event ID or an existing run."""
 
 
 class ExecutionEventRepository:
@@ -16,9 +23,9 @@ class ExecutionEventRepository:
         """Store the session supplied by the caller."""
         self._session = session
 
-    def save(self, event: ExecutionEvent) -> ExecutionEvent:
-        """Persist an event and return its validated Pydantic representation."""
-        record = ExecutionEventORM(
+    @staticmethod
+    def _to_record(event: ExecutionEvent) -> ExecutionEventORM:
+        return ExecutionEventORM(
             event_id=event.event_id,
             run_id=event.run_id,
             event_type=event.event_type,
@@ -34,6 +41,10 @@ class ExecutionEventRepository:
             error=event.error,
             metadata_json=event.metadata,
         )
+
+    def save(self, event: ExecutionEvent) -> ExecutionEvent:
+        """Persist an event and return its validated Pydantic representation."""
+        record = self._to_record(event)
         try:
             self._session.add(record)
             self._session.commit()
@@ -42,6 +53,31 @@ class ExecutionEventRepository:
             self._session.rollback()
             raise
         return self._to_schema(record)
+
+    def save_external_run(self, events: list[ExecutionEvent]) -> bool:
+        """Insert one complete run atomically. Exact replay is a successful no-op."""
+        run_id = events[0].run_id
+        model = ExecutionEventORM
+        try:
+            self._session.add_all(self._to_record(event) for event in events)
+            self._session.flush()
+            # SQLite serializes writers. Check after flush, under the write lock,
+            # so even concurrent submissions cannot append to an unrelated run.
+            count = self._session.scalar(select(func.count()).select_from(model).where(model.run_id == run_id))
+            if count != len(events):
+                raise EventConflict()
+            self._session.commit()
+        except IntegrityError:
+            self._session.rollback()
+            query = select(model).where(model.run_id == run_id).limit(len(events) + 1)
+            saved = {row.event_id: self._to_schema(row) for row in self._session.scalars(query)}
+            if saved == {event.event_id: event for event in events}:
+                return False
+            raise EventConflict() from None
+        except Exception:
+            self._session.rollback()
+            raise
+        return True
 
     def get_by_id(self, event_id: UUID) -> ExecutionEvent | None:
         """Return the event with the given ID, or None if it does not exist."""
@@ -53,12 +89,28 @@ class ExecutionEventRepository:
             return None
         return self._to_schema(record)
 
+    def run_exists(self, run_id: UUID, project: str | None = None) -> bool:
+        """Check run existence without fetching its trace payloads."""
+        query = project_run_ids(project) if project else select(ExecutionEventORM.run_id)
+        query = query.where(ExecutionEventORM.run_id == run_id)
+        return self._session.scalar(query.limit(1)) is not None
+
+    def run_boundaries(self, run_id: UUID):
+        """Project the content needed for evaluation without loading intermediate calls."""
+        event = ExecutionEventORM
+        query = (
+            select(event.event_type, event.status, event.input, event.output)
+            .where(event.run_id == run_id, event.event_type.in_(("run_started", "run_completed")))
+            .order_by(event.timestamp, event.event_id)
+        )
+        return self._session.execute(query).mappings()
+
     def get_by_run_id(self, run_id: UUID) -> list[ExecutionEvent]:
         """Return events for one run ordered by timestamp ascending."""
         statement = (
             select(ExecutionEventORM)
             .where(ExecutionEventORM.run_id == run_id)
-            .order_by(ExecutionEventORM.timestamp.asc())
+            .order_by(ExecutionEventORM.timestamp.asc(), ExecutionEventORM.event_id.asc())
         )
         records = self._session.scalars(statement).all()
         return [self._to_schema(record) for record in records]
@@ -74,6 +126,9 @@ class ExecutionEventRepository:
     @staticmethod
     def _to_schema(record: ExecutionEventORM) -> ExecutionEvent:
         """Convert an ORM event to the public Pydantic schema."""
+        duration = record.duration_ms
+        if type(duration) not in (int, float) or duration < 0 or not math.isfinite(duration):
+            duration = None
         return ExecutionEvent(
             event_id=record.event_id,
             run_id=record.run_id,
@@ -86,7 +141,7 @@ class ExecutionEventRepository:
             status=record.status,
             input=record.input,
             output=record.output,
-            duration_ms=record.duration_ms,
+            duration_ms=duration,
             error=record.error,
-            metadata=record.metadata_json,
+            metadata=record.metadata_json if isinstance(record.metadata_json, dict) else {},
         )
