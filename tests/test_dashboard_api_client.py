@@ -21,6 +21,7 @@ class MockResponse:
         self.status_code = status_code
         self.ok = 200 <= status_code < 400
         self.payload = payload
+        self.headers = {}
         self.json_error = json_error
 
     def json(self) -> Any:
@@ -29,9 +30,14 @@ class MockResponse:
         return self.payload
 
 
-def test_admin_password_only_goes_to_the_combined_loopback_service(monkeypatch):
+def test_session_only_goes_to_the_combined_loopback_service(monkeypatch):
+    import streamlit as st
+    from types import SimpleNamespace
+    from app.core import public
+
     monkeypatch.setenv("PORT", "18476")
-    monkeypatch.setenv("AGENTSENTINEL_ADMIN_PASSWORD", "temporary-offline-password")
+    monkeypatch.setattr(public, "budget", public.CallBudget(public.Limits.from_env()))
+    monkeypatch.setattr(st, "context", SimpleNamespace(cookies={public.COOKIE: "visitor", "other": "private"}))
     calls = []
 
     def capture(url, **kwargs):
@@ -41,9 +47,9 @@ def test_admin_password_only_goes_to_the_combined_loopback_service(monkeypatch):
     monkeypatch.setattr(requests, "get", capture)
     for base in ("http://127.0.0.1:18476", "http://127.0.0.1:8000", "https://other.invalid"):
         AgentSentinelAPIClient(base).get("/api/v1/executions")
-    assert calls[0]["auth"] == ("admin", "temporary-offline-password")
+    assert calls[0]["cookies"] == {public.COOKIE: "visitor"}
     assert calls[0]["allow_redirects"] is False
-    assert all("auth" not in call for call in calls[1:])
+    assert all("cookies" not in call for call in calls[1:])
 
 
 def test_post_sends_json_and_uses_configured_timeout(
@@ -151,3 +157,12 @@ def test_post_rejects_non_json_response_safely(
         AgentSentinelAPIClient().post("/api/v1/evaluations", json={})
 
     assert "sensitive" not in str(error_info.value)
+
+
+def test_model_limit_uses_fixed_message(monkeypatch):
+    response = MockResponse(status_code=429, payload={"detail": "private-provider-error"})
+    response.headers["X-AgentSentinel-Limit"] = "hour"
+    monkeypatch.setattr(requests, "post", lambda *args, **kwargs: response)
+    with pytest.raises(APIClientError, match="hourly") as caught:
+        AgentSentinelAPIClient().post("/api/v1/agent/run", json={"question": "Hello"})
+    assert "private-provider-error" not in str(caught.value)

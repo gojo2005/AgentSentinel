@@ -4,6 +4,7 @@ import streamlit as st
 from pydantic import ValidationError
 
 from app.api.schemas.agent import AgentRunResponse, CompareResponse, ModelList, ModelResult
+from app.core import public
 from app.dashboard.api_client import APIClientError
 from app.dashboard.ui import API, card, detail, duration, header, money, navigate, number, post, read, safe, totals
 from app.monitoring.schemas import PLAYGROUND_PROJECT
@@ -59,7 +60,8 @@ def _response(result, index):
             st.badge(result.status.title(), color="red" if failed else "green")
         st.text(safe(result.model))
         if failed:
-            st.error("Agent execution failed. Inspect the trace for available error details.")
+            st.error(result.error if result.error in public.MESSAGES.values() else
+                     "Agent execution failed. Inspect the trace for available error details.")
         elif result.answer:
             st.markdown(safe(result.answer), unsafe_allow_html=False)
         else:
@@ -92,7 +94,9 @@ def _sdk():
                 'def answer(question):\n'
                 '    return agent.invoke(question)', language="python")
         st.caption("The decorator sends run boundaries without prompts or responses. Use record_llm "
-                   "and record_tool for measured operations. Select your project in Monitoring.")
+                   "and record_tool for measured operations.")
+        if public.budget:
+            st.caption("SDK traces are private and do not appear in public browser sessions.")
 
 
 def render():
@@ -127,7 +131,8 @@ def render():
         if duplicate:
             st.warning("Choose two different models to compare.")
         with st.form("prompt_form", border=False, enter_to_submit=False):
-            prompt = st.text_area("Prompt", height=150, max_chars=4000, key="prompt",
+            maximum = public.budget.limits.prompt_chars if public.budget else 4000
+            prompt = st.text_area("Prompt", height=150, max_chars=maximum, key="prompt",
                                   placeholder="Ask the agent a question or give it a task…")
             with st.container(horizontal=True, vertical_alignment="center"):
                 submitted = st.form_submit_button(

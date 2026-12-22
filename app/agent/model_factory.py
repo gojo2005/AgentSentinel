@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Sequence
 
+from app.core import public
 from core.config import get_llm_provider
 
 if TYPE_CHECKING:
@@ -133,7 +134,10 @@ def create_unbound_chat_model(spec: ModelSpec | None = None) -> tuple[BaseChatMo
     if not key:
         names = " or ".join(spec.credential_names)
         raise ModelConfigurationError(f"{names} is required for {spec.provider}.")
-    from langchain_litellm import ChatLiteLLM
+    if public.budget:
+        from app.agent.public_model import PublicChatModel as ChatLiteLLM
+    else:
+        from langchain_litellm import ChatLiteLLM
 
     chat_model = ChatLiteLLM(
         model=spec.id,

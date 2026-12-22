@@ -145,6 +145,46 @@ AGENTSENTINEL_INGEST_API_KEY=replace_with_a_private_value
 
 Open the [dashboard](http://localhost:8501), [API docs](http://127.0.0.1:8000/docs), [health check](http://127.0.0.1:8000/health), or [model discovery](http://127.0.0.1:8000/api/v1/models). Comparing models makes two independent runs and may incur provider charges.
 
+## Password-free Render service
+
+Use a single Python web service with build command `python -m pip install -r requirements.txt`,
+start command `python -m app.asgi` and health path `/health`. This starts one Uvicorn worker,
+runs Alembic, and mounts Streamlit and FastAPI on Render's assigned port. Keep the
+two development servers above private. They use the original shared workspace.
+
+Set these values in Render's environment settings. Keep provider keys in secret values.
+
+```dotenv
+PYTHON_VERSION=3.11.16
+AGENTSENTINEL_LLM_PROVIDER=groq
+GROQ_MODEL=openai/gpt-oss-20b
+GROQ_API_KEY=<Groq secret>
+GEMINI_API_KEY=<Gemini secret>
+```
+
+Set a separate `AGENTSENTINEL_INGEST_API_KEY` only to enable SDK ingestion.
+SDK and pre-existing traces remain hidden from public sessions. Visitors can see runs,
+evaluations and diagnostics created with their signed browser cookie. API clients
+should open `/` first and retain the cookie. Treat it as private. Clearing it loses
+access to that history. Prompts and answers are stored in SQLite and inference
+inputs go to the selected provider. Avoid submitting sensitive information.
+
+The optional settings in [.env.example](.env.example) default to 10 model attempts
+per rolling hour and 100 across the service per UTC day. The session carries a
+quota identifier derived from the Render proxy's visitor address when available.
+Browsers sharing an address may share the hourly allowance. Without an address,
+the limit applies to the anonymous session. These are best-effort restrictions
+on anonymous visitors. Use provider-side spending limits where available.
+
+Each comparison leg, tool follow-up, LLM judge and AI explanation counts separately,
+including failed provider attempts. Rules use no model calls. Defaults allow 2,000
+characters per prompt or across explicit evaluation fields, 512 output tokens and
+a 20-second timeout per call, and three model turns per agent run.
+
+**Restarts reset both counters and invalidate signed sessions.** Keep one worker
+and one instance. [Render Free storage is ephemeral](https://render.com/docs/free),
+so spin-down, restarts and redeploys can also erase the SQLite database.
+
 ## Connect an application
 
 With the external application's Python environment active, install the SDK from the AgentSentinel repository root.

@@ -52,7 +52,7 @@ def redact_configured_secrets(value: Any) -> Any:
     secrets = {
         secret
         for name, secret in os.environ.items()
-        if secret and name != "AGENTSENTINEL_MAX_TOKENS" and any(
+        if secret and name not in {"AGENTSENTINEL_MAX_TOKENS", "AGENTSENTINEL_MAX_OUTPUT_TOKENS"} and any(
             marker in name.casefold()
             for marker in ("key", "secret", "token", "password", "credential")
         )

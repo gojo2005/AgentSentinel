@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.agent.model_factory import create_unbound_chat_model
+from app.core.public import PublicLimit
 from app.core.sanitization import redact_configured_secrets
 from app.core.structured import structured_call
 from app.core.workflow_errors import log_workflow_failure
@@ -85,6 +86,8 @@ def explain_report(report: DiagnosticReport) -> ExplanationResult:
         if explanation.possible_cause not in [item["likely_cause"] for item in data["findings"]]:
             explanation.possible_cause = None
         return ExplanationResult(status="available", explanation=explanation, metadata=accounting)
+    except PublicLimit:
+        raise
     except Exception as error:
         correlation = log_workflow_failure(f"diagnostic_explanation_{stage}", error)
         return ExplanationResult(status="unavailable", metadata={

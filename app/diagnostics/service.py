@@ -4,6 +4,7 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from app.core.public import PublicLimit
 from app.core.workflow_errors import (
     DiagnosticFailedError,
     ExecutionNotFoundError,
@@ -59,7 +60,12 @@ class DiagnosticService:
             if report.run_id != run_id:
                 raise ValueError("Diagnostic report belongs to another run.")
             if explain is True:
-                report.metadata["ai_explanation"] = explain_report(report).model_dump(mode="json")
+                try:
+                    report.metadata["ai_explanation"] = explain_report(report).model_dump(mode="json")
+                except PublicLimit as exc:
+                    report.metadata["ai_explanation"] = {
+                        "status": "unavailable", "metadata": {"reason": str(exc)},
+                    }
             return self._reports.save(report)
         except Exception as error:
             correlation_id = log_workflow_failure("diagnostic_generation", error)

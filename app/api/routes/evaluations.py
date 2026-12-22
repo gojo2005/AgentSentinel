@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.api.schemas.evaluation import EvaluationListResponse, EvaluationRequest
 from app.api.schemas.execution import ProjectFilter
+from app.core.public import check_prompt
 from app.core.workflow_errors import (
     EvaluationConfigurationError,
     EvaluationFailedError,
@@ -36,6 +37,7 @@ def create_execution_evaluation(
     project: ProjectFilter = None,
 ) -> EvaluationResult:
     """Evaluate one execution and persist a new result."""
+    check_prompt(request.question, request.answer, request.reference_answer, request.context)
     try:
         return EvaluationService(session).evaluate_run(
             run_id,

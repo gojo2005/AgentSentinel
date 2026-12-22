@@ -2,6 +2,7 @@
 import streamlit as st
 from pydantic import ValidationError
 
+from app.core import public
 from app.dashboard import insights, monitoring, overview, playground
 from app.dashboard.api_client import APIClientError
 from app.dashboard.ui import navigate, refresh
@@ -59,6 +60,10 @@ with st.sidebar:
     st.divider()
     st.button("Refresh data", icon=":material/refresh:", on_click=refresh, width="stretch")
     st.caption("Timestamps and date filters use UTC.")
+    if public.budget:
+        limits = public.budget.limits
+        st.caption(f"Private to this browser session. {limits.hourly} model calls per hour, "
+                   f"{limits.daily} shared per UTC day. Tool follow-ups count separately.")
 
 try:
     SECTIONS[state.section][1]()

@@ -6,8 +6,23 @@ from uuid import UUID
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.orm import Session
 
+from app.core import public
 from app.monitoring.schemas import PLAYGROUND_PROJECT
 from app.storage.models import ExecutionEventORM as Event
+
+
+OWNER_KEY = "_agentsentinel_owner"
+
+
+def visible(query, model=Event):
+    """Scope traces, derived reports and aggregates before counting or paging."""
+    current = public.visitor.get()
+    if current is None:
+        return query.where(False) if public.budget else query
+    metadata = Event.metadata_json
+    stored_owner = case((func.json_valid(metadata), func.json_extract(metadata, "$." + OWNER_KEY)))
+    owned = select(Event.run_id).where(Event.event_type == "run_started", stored_owner == current.owner)
+    return query.where(model.run_id.in_(owned))
 
 
 def _project():
@@ -37,7 +52,7 @@ def execution_filters(session: Session) -> dict:
     models = (select(Event.model)
               .where(Event.event_type == "llm_call", Event.model.is_not(None), Event.model != "")
               .distinct().order_by(Event.model).limit(100))
-    return {"projects": session.scalars(projects).all(), "models": session.scalars(models).all()}
+    return {"projects": session.scalars(visible(projects)).all(), "models": session.scalars(visible(models)).all()}
 
 
 def execution_summaries(
@@ -72,6 +87,7 @@ def execution_summaries(
         tool.label("tool"), (tool & failure).label("failed_tool"),
         first_agent.label("agent"), last_duration.label("duration"),
     )
+    rows = visible(rows)
     if run_id:
         rows = rows.where(Event.run_id == run_id)
     if project:

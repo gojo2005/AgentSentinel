@@ -6,6 +6,7 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from app.core.public import PublicLimit
 from app.core.workflow_errors import (
     EvaluationConfigurationError,
     EvaluationFailedError,
@@ -113,6 +114,8 @@ class EvaluationService:
                 question=question, answer=answer, run_id=run_id,
                 reference_answer=usable_text(reference_answer), context=usable_text(context),
             )
+        except PublicLimit:
+            raise
         except Exception as error:
             correlation_id = log_workflow_failure(f"{evaluator}_evaluation", error)
             raise EvaluationFailedError("Evaluation could not be completed.", correlation_id) from error

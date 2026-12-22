@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.diagnostics.schemas import DiagnosticFinding, DiagnosticReport
-from app.storage.execution_queries import project_run_ids
+from app.storage.execution_queries import project_run_ids, visible
 from app.storage.models import DiagnosticFindingORM, DiagnosticReportORM
 
 _LIKELY_CAUSE = "_agentsentinel_likely_cause"
@@ -61,7 +61,7 @@ class DiagnosticReportRepository:
             .options(selectinload(DiagnosticReportORM.findings))
             .where(DiagnosticReportORM.report_id == report_id)
         )
-        record = self._session.scalars(statement).first()
+        record = self._session.scalars(visible(statement, DiagnosticReportORM)).first()
         if record is None:
             return None
         return self._to_schema(record)
@@ -74,13 +74,14 @@ class DiagnosticReportRepository:
             .where(DiagnosticReportORM.run_id == run_id)
             .order_by(DiagnosticReportORM.timestamp.asc())
         )
-        records = self._session.scalars(statement).all()
+        records = self._session.scalars(visible(statement, DiagnosticReportORM)).all()
         return [self._to_schema(record) for record in records]
 
     def status_counts(self, project: str | None = None, *, run_ids=None) -> dict[str, int]:
         """Count reports independently of how many findings they have."""
         state = DiagnosticReportORM.overall_status
         query = select(state, func.count()).group_by(state)
+        query = visible(query, DiagnosticReportORM)
         if run_ids is not None:
             query = query.where(DiagnosticReportORM.run_id.in_(run_ids))
         elif project:
@@ -95,6 +96,7 @@ class DiagnosticReportRepository:
         query = select(model).options(selectinload(model.findings))
         if project:
             query = query.where(model.run_id.in_(project_run_ids(project)))
+        query = visible(query, model)
         if status:
             query = query.where(model.overall_status == status)
         query = query.order_by(model.timestamp.desc(), model.report_id.desc())
@@ -108,7 +110,7 @@ class DiagnosticReportRepository:
             .options(selectinload(DiagnosticReportORM.findings))
             .order_by(DiagnosticReportORM.timestamp.asc())
         )
-        records = self._session.scalars(statement).all()
+        records = self._session.scalars(visible(statement, DiagnosticReportORM)).all()
         return [self._to_schema(record) for record in records]
 
     @staticmethod

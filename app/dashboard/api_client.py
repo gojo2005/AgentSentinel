@@ -8,6 +8,7 @@ import requests
 from pydantic import ValidationError
 
 from app.api.schemas.analytics import AnalyticsOverview
+from app.core import public
 
 DEFAULT_API_URL = "http://127.0.0.1:8000"
 """Default base URL for the local AgentSentinel API."""
@@ -69,11 +70,14 @@ class AgentSentinelAPIClient:
             if path == "/api/v1/agent/compare":
                 timeout = 260.0  # Two sequential agent runs.
         request_kwargs: dict[str, Any] = {"timeout": timeout}
-        password = os.getenv("AGENTSENTINEL_ADMIN_PASSWORD")
         local_url = f"http://127.0.0.1:{os.getenv('PORT', '8000')}"
-        if password and self._base_url == local_url:
-            # Only the server-side loopback client may use the combined service login.
-            request_kwargs.update(auth=("admin", password), allow_redirects=False,
+        if public.budget and self._base_url == local_url:
+            import streamlit as st
+
+            cookie = st.context.cookies.get(public.COOKIE)
+            if not cookie:
+                raise APIClientError(public.MESSAGES["session"])
+            request_kwargs.update(cookies={public.COOKIE: cookie}, allow_redirects=False,
                                   proxies={"http": "", "all": ""})
         if params is not None:
             request_kwargs["params"] = params
@@ -95,8 +99,9 @@ class AgentSentinelAPIClient:
             ) from None
 
         if not response.ok:
+            code = response.headers.get("X-AgentSentinel-Limit")
             raise APIClientError(
-                f"The backend returned an HTTP {response.status_code} response.",
+                public.MESSAGES.get(code, f"The backend returned an HTTP {response.status_code} response."),
                 status_code=response.status_code,
             )
 

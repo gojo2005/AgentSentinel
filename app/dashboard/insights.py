@@ -3,6 +3,7 @@
 import streamlit as st
 from pydantic import ValidationError
 
+from app.core import public
 from app.dashboard.api_client import APIClientError
 from app.dashboard.ui import (
     API, RUNS, card, focus_history, header, history, navigate, post, read, reset_runs, safe, snapshot, stamp,
@@ -154,7 +155,11 @@ def _evaluation(run):
         else:
             st.caption("Local keyword and reference checks can miss paraphrases and contradictions.")
         with st.form(f"evaluate_{run.run_id}", border=False, enter_to_submit=False):
-            st.caption("Blank fields use captured text. Supply both fields for SDK runs without content.")
+            if public.budget:
+                st.caption(f"Blank fields use captured text. Up to {public.budget.limits.prompt_chars:,} "
+                           "characters across the fields you enter.")
+            else:
+                st.caption("Blank fields use captured text. Supply both fields for SDK runs without content.")
             payload = {"evaluator": method}
             for field, name in (("question", "Question"), ("answer", "Final answer"),
                                 ("reference_answer", "Reference answer (optional)"),

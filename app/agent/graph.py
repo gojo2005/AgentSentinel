@@ -20,6 +20,7 @@ from app.agent.model_factory import (
     ModelSpec, create_chat_model, get_model_identity, invocation_messages,
 )
 from app.agent.tools import calculator, knowledge_base_search, mock_weather
+from app.core import public
 from app.core.sanitization import redact_configured_secrets
 from app.monitoring.event_logger import EventLogger
 from app.monitoring.pricing import estimate_model_cost
@@ -167,6 +168,10 @@ def call_model(
             ),
         },
     )
+    if public.budget and response.tool_calls:
+        turns = 1 + sum(isinstance(msg, AIMessage) for msg in state["messages"])
+        if turns >= public.budget.limits.iterations:
+            raise public.PublicLimit("iterations", 409)
     return {"messages": [response]}
 
 
@@ -304,6 +309,8 @@ def run_agent(
                 ]
             },
             config={
+                **({"recursion_limit": 2 * public.budget.limits.iterations,
+                    "max_concurrency": 2} if public.budget else {}),
                 "configurable": {
                     _RUN_ID_CONFIG_KEY: run_id,
                     _EVENT_LOGGER_CONFIG_KEY: selected_logger,

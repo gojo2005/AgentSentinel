@@ -6,7 +6,7 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.evaluation.schemas import EvaluationResult
-from app.storage.execution_queries import project_run_ids
+from app.storage.execution_queries import project_run_ids, visible
 from app.storage.models import EvaluationResultORM
 
 # Keep internal fields separate from arbitrary metadata supplied by older clients.
@@ -54,7 +54,7 @@ class EvaluationResultRepository:
         statement = select(EvaluationResultORM).where(
             EvaluationResultORM.evaluation_id == evaluation_id
         )
-        record = self._session.scalars(statement).first()
+        record = self._session.scalars(visible(statement, EvaluationResultORM)).first()
         if record is None:
             return None
         return self._to_schema(record)
@@ -66,14 +66,14 @@ class EvaluationResultRepository:
             .where(EvaluationResultORM.run_id == run_id)
             .order_by(EvaluationResultORM.timestamp.asc())
         )
-        records = self._session.scalars(statement).all()
+        records = self._session.scalars(visible(statement, EvaluationResultORM)).all()
         return [self._to_schema(record) for record in records]
 
     def latest_for_run(self, run_id: UUID) -> EvaluationResult | None:
         """Use the indexed run and timestamp, with a deterministic tie breaker."""
         model = EvaluationResultORM
         row = self._session.scalar(
-            select(model).where(model.run_id == run_id)
+            visible(select(model), model).where(model.run_id == run_id)
             .order_by(model.timestamp.desc(), model.evaluation_id.desc()).limit(1)
         )
         return self._to_schema(row) if row else None
@@ -91,6 +91,7 @@ class EvaluationResultRepository:
             *(func.avg(getattr(model, field)) for field in fields),
             func.avg(case((numeric & faith.between(0, 1), faith))),
         )
+        query = visible(query, EvaluationResultORM)
         if run_ids is not None:
             query = query.where(model.run_id.in_(run_ids))
         elif project:
@@ -106,6 +107,7 @@ class EvaluationResultRepository:
         query = select(model)
         if project:
             query = query.where(model.run_id.in_(project_run_ids(project)))
+        query = visible(query, model)
         if status:
             query = query.where(model.passed.is_({"passed": True, "failed": False, "unknown": None}[status]))
         if evaluator:
@@ -120,7 +122,7 @@ class EvaluationResultRepository:
         statement = select(EvaluationResultORM).order_by(
             EvaluationResultORM.timestamp.asc()
         )
-        records = self._session.scalars(statement).all()
+        records = self._session.scalars(visible(statement, EvaluationResultORM)).all()
         return [self._to_schema(record) for record in records]
 
     @staticmethod

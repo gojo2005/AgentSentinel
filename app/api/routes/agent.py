@@ -11,7 +11,9 @@ from app.api.schemas.agent import (
     AgentRunRequest, AgentRunResponse, CompareRequest, CompareResponse, ModelInfo,
     ModelList, ModelResult,
 )
+from app.core import public
 from app.core.composition import create_production_event_logger
+from app.core.sanitization import redact_configured_secrets
 from app.detection.failure_detector import FailureDetector
 from app.monitoring.usage import UsageTotals, extract_token_usage, recorded_cost
 
@@ -52,6 +54,9 @@ def run_agent_endpoint(request: AgentRunRequest) -> AgentRunResponse:
     if request.provider and not request.model:
         raise HTTPException(422, "Select a model when specifying a provider.")
     spec = _selection(request.model, request.provider) if request.model else None
+    public.check_prompt(request.question)
+    if public.budget:
+        public.budget.check()
     try:
         logger = create_production_event_logger()
         if spec:
@@ -59,6 +64,8 @@ def run_agent_endpoint(request: AgentRunRequest) -> AgentRunResponse:
         else:
             answer = run_agent(request.question, logger=logger)
         events = logger.get_events()
+    except public.PublicLimit:
+        raise
     except ModelConfigurationError:
         raise HTTPException(503, "The selected model is not configured on this server.") from None
     except Exception:
@@ -77,7 +84,7 @@ def run_agent_endpoint(request: AgentRunRequest) -> AgentRunResponse:
     return AgentRunResponse(
         run_id=run_ids.pop(),
         question=request.question,
-        answer=answer,
+        answer=redact_configured_secrets(answer) if public.budget else answer,
         status="completed",
         monitoring_complete=False if logger.persistence_failures else None,
     )
@@ -90,6 +97,10 @@ def _compare_one(question: str, spec: ModelSpec) -> ModelResult:
     answer = error = None
     try:
         answer = run_agent(question, logger=logger, model=spec, run_id=run_id)
+        if public.budget:
+            answer = redact_configured_secrets(answer)
+    except public.PublicLimit as exc:
+        error = str(exc)
     except ModelConfigurationError:
         error = "Provider credentials are missing on the server."
     except Exception:
@@ -123,6 +134,9 @@ def compare_models(request: CompareRequest) -> CompareResponse:
     first, second = (_selection(name) for name in request.models)
     if first == second:
         raise HTTPException(422, "Select two different models.")
+    public.check_prompt(request.question)
+    if public.budget:
+        public.budget.check(minimum=2)
     return CompareResponse(
         question=request.question,
         results=(_compare_one(request.question, first), _compare_one(request.question, second)),

@@ -7,8 +7,9 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.public import visitor
 from app.monitoring.schemas import ExecutionEvent
-from app.storage.execution_queries import project_run_ids
+from app.storage.execution_queries import OWNER_KEY, project_run_ids, visible
 from app.storage.models import ExecutionEventORM
 
 
@@ -45,6 +46,9 @@ class ExecutionEventRepository:
     def save(self, event: ExecutionEvent) -> ExecutionEvent:
         """Persist an event and return its validated Pydantic representation."""
         record = self._to_record(event)
+        current = visitor.get()
+        if event.event_type == "run_started" and current:
+            record.metadata_json = {**event.metadata, OWNER_KEY: current.owner}
         try:
             self._session.add(record)
             self._session.commit()
@@ -84,7 +88,7 @@ class ExecutionEventRepository:
         statement = select(ExecutionEventORM).where(
             ExecutionEventORM.event_id == event_id
         )
-        record = self._session.scalars(statement).first()
+        record = self._session.scalars(visible(statement)).first()
         if record is None:
             return None
         return self._to_schema(record)
@@ -93,7 +97,7 @@ class ExecutionEventRepository:
         """Check run existence without fetching its trace payloads."""
         query = project_run_ids(project) if project else select(ExecutionEventORM.run_id)
         query = query.where(ExecutionEventORM.run_id == run_id)
-        return self._session.scalar(query.limit(1)) is not None
+        return self._session.scalar(visible(query).limit(1)) is not None
 
     def run_boundaries(self, run_id: UUID):
         """Project the content needed for evaluation without loading intermediate calls."""
@@ -103,7 +107,7 @@ class ExecutionEventRepository:
             .where(event.run_id == run_id, event.event_type.in_(("run_started", "run_completed")))
             .order_by(event.timestamp, event.event_id)
         )
-        return self._session.execute(query).mappings()
+        return self._session.execute(visible(query)).mappings()
 
     def get_by_run_id(self, run_id: UUID) -> list[ExecutionEvent]:
         """Return events for one run ordered by timestamp ascending."""
@@ -112,7 +116,7 @@ class ExecutionEventRepository:
             .where(ExecutionEventORM.run_id == run_id)
             .order_by(ExecutionEventORM.timestamp.asc(), ExecutionEventORM.event_id.asc())
         )
-        records = self._session.scalars(statement).all()
+        records = self._session.scalars(visible(statement)).all()
         return [self._to_schema(record) for record in records]
 
     def get_all(self) -> list[ExecutionEvent]:
@@ -120,7 +124,7 @@ class ExecutionEventRepository:
         statement = select(ExecutionEventORM).order_by(
             ExecutionEventORM.timestamp.asc()
         )
-        records = self._session.scalars(statement).all()
+        records = self._session.scalars(visible(statement)).all()
         return [self._to_schema(record) for record in records]
 
     @staticmethod
@@ -143,5 +147,6 @@ class ExecutionEventRepository:
             output=record.output,
             duration_ms=duration,
             error=record.error,
-            metadata=record.metadata_json if isinstance(record.metadata_json, dict) else {},
+            metadata={k: v for k, v in record.metadata_json.items() if k != OWNER_KEY}
+            if isinstance(record.metadata_json, dict) else {},
         )
