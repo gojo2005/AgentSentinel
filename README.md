@@ -253,3 +253,9 @@ With pytest installed in the project environment, run:
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
 ```
+## Author
+
+**Prithvi Raj Mukhiya**  
+Electronics and Communication Engineering, IIIT Kota  
+Interests include Generative AI, LLM systems, Retrieval-Augmented Generation, Agentic AI, Machine Learning, and AI Engineering.
+
