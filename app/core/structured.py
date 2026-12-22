@@ -3,15 +3,15 @@
 import json
 from time import perf_counter
 
-from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import HumanMessage, SystemMessage
-
 from app.monitoring.pricing import estimate_model_cost
 from app.monitoring.usage import extract_token_usage
 
 
 def structured_call(llm, provider, model, schema: dict, instructions: str, data: dict):
     """Return only parsed output and accounting, never persist the raw response."""
+    from langchain_core.language_models import BaseChatModel
+    from langchain_core.messages import HumanMessage, SystemMessage
+
     include_raw = isinstance(llm, BaseChatModel)
     runnable = llm.with_structured_output(
         schema, method="json_mode", **({"include_raw": True} if include_raw else {}),

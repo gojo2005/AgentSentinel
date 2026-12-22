@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import langchain_litellm
 import pytest
 from langchain_litellm import ChatLiteLLM
 
@@ -36,7 +37,7 @@ def test_groq_is_the_default_and_uses_litellm(
         captured.append(kwargs)
         return model
 
-    monkeypatch.setattr(model_factory, "ChatLiteLLM", create_groq_adapter)
+    monkeypatch.setattr(langchain_litellm, "ChatLiteLLM", create_groq_adapter)
 
     selection = model_factory.create_chat_model(tools)
 
@@ -86,7 +87,7 @@ def test_litellm_providers_use_chat_litellm_and_bind_tools(
         captured.append(kwargs)
         return model
 
-    monkeypatch.setattr(model_factory, "ChatLiteLLM", create_chat_litellm)
+    monkeypatch.setattr(langchain_litellm, "ChatLiteLLM", create_chat_litellm)
 
     selection = model_factory.create_chat_model(tools)
 
@@ -153,7 +154,7 @@ def test_missing_provider_credentials_raise_safe_configuration_error(
     for credential_name in credential_names:
         monkeypatch.delenv(credential_name, raising=False)
     monkeypatch.setattr(
-        model_factory,
+        langchain_litellm,
         "ChatLiteLLM",
         lambda **_: pytest.fail("ChatLiteLLM should not be constructed"),
     )
@@ -198,7 +199,7 @@ def test_gemini_accepts_google_api_key_alias(
     monkeypatch.setenv("GOOGLE_API_KEY", "placeholder-google-key")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setattr(
-        model_factory,
+        langchain_litellm,
         "ChatLiteLLM",
         lambda **kwargs: FakeChatModel(**kwargs),
     )
@@ -217,7 +218,7 @@ def test_llm_judge_uses_configured_provider_without_binding_tools(
     monkeypatch.setenv("LITELLM_MODEL", "openai/gpt-4o-mini")
     monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
     monkeypatch.setattr(
-        model_factory,
+        langchain_litellm,
         "ChatLiteLLM",
         lambda **_: model,
     )

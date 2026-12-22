@@ -1,10 +1,10 @@
 """LLM-based evaluation of agent responses, independent of agent execution."""
 
-import math
-from typing import Any
-from uuid import UUID
+from __future__ import annotations
 
-from langchain_core.language_models import BaseChatModel
+import math
+from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
 from app.agent.model_factory import create_unbound_chat_model
 from app.core.sanitization import redact_configured_secrets
@@ -12,6 +12,9 @@ from app.core.structured import structured_call
 from app.evaluation.inputs import usable_text
 from app.evaluation.schemas import EvaluationResult
 from app.evaluation.scoring import score_response
+
+if TYPE_CHECKING:
+    from langchain_core.language_models import BaseChatModel
 
 
 _SCORE = {"type": "number", "minimum": 0, "maximum": 1}

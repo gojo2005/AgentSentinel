@@ -4,7 +4,6 @@ from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
 
-from app.agent.graph import run_agent
 from app.agent.model_factory import (
     ModelConfigurationError, ModelSpec, default_model, resolve_model, supported_models,
 )
@@ -17,6 +16,13 @@ from app.detection.failure_detector import FailureDetector
 from app.monitoring.usage import UsageTotals, extract_token_usage, recorded_cost
 
 router = APIRouter(tags=["agent"])
+
+
+def run_agent(*args, **kwargs):
+    """Defer graph compilation until a run is explicitly requested."""
+    from app.agent.graph import run_agent as execute
+
+    return execute(*args, **kwargs)
 
 
 @router.get("/models")

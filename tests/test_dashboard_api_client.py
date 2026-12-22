@@ -29,6 +29,23 @@ class MockResponse:
         return self.payload
 
 
+def test_admin_password_only_goes_to_the_combined_loopback_service(monkeypatch):
+    monkeypatch.setenv("PORT", "18476")
+    monkeypatch.setenv("AGENTSENTINEL_ADMIN_PASSWORD", "temporary-offline-password")
+    calls = []
+
+    def capture(url, **kwargs):
+        calls.append(kwargs)
+        return MockResponse(payload={})
+
+    monkeypatch.setattr(requests, "get", capture)
+    for base in ("http://127.0.0.1:18476", "http://127.0.0.1:8000", "https://other.invalid"):
+        AgentSentinelAPIClient(base).get("/api/v1/executions")
+    assert calls[0]["auth"] == ("admin", "temporary-offline-password")
+    assert calls[0]["allow_redirects"] is False
+    assert all("auth" not in call for call in calls[1:])
+
+
 def test_post_sends_json_and_uses_configured_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

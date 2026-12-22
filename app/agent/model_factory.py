@@ -1,16 +1,18 @@
 """Provider-aware construction of tool-bound chat models."""
 
+from __future__ import annotations
+
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, Sequence
-
-from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, AnyMessage
-from langchain_core.runnables import Runnable
+from typing import TYPE_CHECKING, Any, Sequence
 
 from core.config import get_llm_provider
-from langchain_litellm import ChatLiteLLM
+
+if TYPE_CHECKING:
+    from langchain_core.language_models import BaseChatModel
+    from langchain_core.messages import AIMessage, AnyMessage
+    from langchain_core.runnables import Runnable
 
 
 _LLM_REQUEST_TIMEOUT_SECONDS = 60.0
@@ -131,6 +133,8 @@ def create_unbound_chat_model(spec: ModelSpec | None = None) -> tuple[BaseChatMo
     if not key:
         names = " or ".join(spec.credential_names)
         raise ModelConfigurationError(f"{names} is required for {spec.provider}.")
+    from langchain_litellm import ChatLiteLLM
+
     chat_model = ChatLiteLLM(
         model=spec.id,
         api_key=key,
@@ -160,6 +164,8 @@ def invocation_messages(messages: list[AnyMessage], provider: str) -> list[AnyMe
     """
     if provider != "Gemini":
         return messages
+    from langchain_core.messages import AIMessage
+
     return [
         msg.model_copy(update={"tool_calls": []})
         if isinstance(msg, AIMessage) and msg.tool_calls and msg.additional_kwargs.get("tool_calls")

@@ -69,6 +69,12 @@ class AgentSentinelAPIClient:
             if path == "/api/v1/agent/compare":
                 timeout = 260.0  # Two sequential agent runs.
         request_kwargs: dict[str, Any] = {"timeout": timeout}
+        password = os.getenv("AGENTSENTINEL_ADMIN_PASSWORD")
+        local_url = f"http://127.0.0.1:{os.getenv('PORT', '8000')}"
+        if password and self._base_url == local_url:
+            # Only the server-side loopback client may use the combined service login.
+            request_kwargs.update(auth=("admin", password), allow_redirects=False,
+                                  proxies={"http": "", "all": ""})
         if params is not None:
             request_kwargs["params"] = params
         if json_body is not None:
